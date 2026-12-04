@@ -1,0 +1,19 @@
+herdr-harness
+Copyright 2026 Vitor Perez
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project is NOT part of Herdr and is not affiliated with or endorsed by
+its authors. It is an add-on layer ("hh", role templates and one skill) that
+drives the official Herdr runtime through its public command-line tools
+(`hc` and `herdr-app`).
+
+Herdr (https://herdr.dev) is a third-party open source project distributed
+under the Apache License, Version 2.0. The parts this project drives are
+herdr-core, the `hc` command (https://github.com/herdrdev/herdr-core,
+https://herdr.dev/core) and the Herdr desktop app (https://github.com/herdrdev/herdr-app,
+https://herdr.dev/download). Neither is included in this repository: install
+them from the official sources listed in README.md. All rights in Herdr belong
+to its authors.
+
+Claude and Claude Code are products of Anthropic. They are not included here.

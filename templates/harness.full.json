@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "visible": false,
+  "roles": {
+    "pilot": {
+      "provider": "claude",
+      "model": "opus",
+      "effort": "medium",
+      "permission": "auto",
+      "readonly": false,
+      "skills": [],
+      "description": "Planeja a missão, delega cada atividade a um papel e verifica a entrega. Não executa."
+    },
+    "scout": {
+      "provider": "claude",
+      "model": "haiku",
+      "effort": "low",
+      "permission": "auto",
+      "readonly": true,
+      "skills": [],
+      "description": "Pesquisa e mapeia: acha arquivos, símbolos, docs. Só leitura. O papel mais barato."
+    },
+    "builder": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "medium",
+      "permission": "auto",
+      "readonly": false,
+      "skills": [
+        "oc-blackbox",
+        "oc-stamp"
+      ],
+      "description": "Implementa uma mudança concreta: edita, roda testes, faz commit com pathspec."
+    },
+    "reviewer": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "high",
+      "permission": "auto",
+      "readonly": true,
+      "skills": [
+        "advanced-evaluation",
+        "pr-review-toolkit"
+      ],
+      "description": "Revisa um diff/arquivos de forma adversarial: path:linha, problema, correção. Não edita."
+    },
+    "runner": {
+      "provider": "claude",
+      "model": "haiku",
+      "effort": "low",
+      "permission": "auto",
+      "readonly": false,
+      "skills": [],
+      "description": "Tarefas mecânicas: rodar build/testes/export, resumir logs, renomear, formatar."
+    },
+    "writer": {
+      "provider": "claude",
+      "model": "sonnet",
+      "effort": "low",
+      "permission": "auto",
+      "readonly": false,
+      "skills": [],
+      "description": "Escreve docs, slides e textos em pt-BR a partir de material já levantado."
+    },
+    "architect": {
+      "provider": "claude",
+      "model": "opus",
+      "effort": "high",
+      "permission": "auto",
+      "readonly": true,
+      "skills": [
+        "agent-harness-construction"
+      ],
+      "description": "Só por escalonamento: decisão difícil de design ou bug que travou os outros papéis."
+    },
+    "harness-smith": {
+      "provider": "claude",
+      "model": "opus",
+      "effort": "high",
+      "permission": "auto",
+      "readonly": false,
+      "skills": [
+        "oc-route",
+        "agent-harness-construction",
+        "advanced-evaluation"
+      ],
+      "description": "Cria/ajusta papéis, skills, checklists e templates do harness DO SPACE onde foi aberto."
+    }
+  }
+}

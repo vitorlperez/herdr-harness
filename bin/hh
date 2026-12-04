@@ -1,0 +1,3049 @@
+#!/usr/bin/env python3
+"""hh — harness de agentes sobre o Herdr (hc).
+
+Config global: ~/.config/herdr-core/harness.json
+Config do Space: <raiz do Space>/.herdr/harness.json (sobrescreve campo a campo por papel)
+Instruções:   ~/.config/herdr-core/harness/roles/<papel>.md  (ou <raiz>/.herdr/roles/<papel>.md)
+
+  hh config  [--cwd D]                         config resolvida (JSON)
+  hh spawn   <papel> [--name N] [--cwd D] [--show|--hidden] "tarefa"
+  hh pilot   [--cwd D] [--space S] [--tab T] ["missão"]   abre o piloto numa aba nova
+  hh argv    <papel> [--cwd D] [--name N] ["tarefa"]      só imprime o comando (JSON)
+  hh set     <papel> <campo> <valor> [--scope space|global] [--cwd D]
+  hh reset   <papel> [--cwd D]                 volta o papel ao global
+  hh visible true|false [--scope ...]          workers como pane visível ou ocultos
+  hh add     <papel> --from <base> [--description "..."] [--scope ...]
+  hh rm-role <papel> [--scope ...]             remove (o piloto não); papel do global só some deste Space
+  hh skills  [--cwd D]                         skills disponíveis (projeto + ~/.claude/skills)
+  hh templates                                 gera templates do hc a partir do global
+  hh usage                                     tokens por terminal (próprio e acumulado c/ filhos)
+  hh accounts [--refresh]                      contas do Claude: uso 5h/semanal e qual será usada agora
+  hh account add <id> [--label L] [--login]    nova conta (pasta ~/.claude-contas/<id>), entra como secundária
+  hh account login|principal|up|down|rm <id>   login numa aba; tornar principal; prioridade; tirar do rodízio
+  hh account label <id> "<nome>" · hh account switch-at <n>   (troca de conta com semanal ≥ n%, padrão 95)
+  hh account principal|up|down <id> --scope space [--cwd D]   ordem só deste Space · hh account reset [--cwd D]
+  hh done    "<resumo>" [--blocked] < resultado   (worker) grava .herdr/runs/<nome>.md (+ cópia em
+             runs/<nome>/rodadaN.md, nunca sobrescreve) e avisa o pai
+  hh shot    <saida.png> [--region x,y,w,h] [--max 1200] [--force]   só a janela do Herdr, recortada/reduzida
+
+Esteiras (1 tarefa = 1 worktree + 1 Space + 1 piloto; dados em <repo>/.herdr/lanes/<id>/):
+  hh lane new [--id ENG-1] [--title T] [--branch B] [--base main] [--no-pilot] [--no-focus] [--cwd D]
+  hh lane close <id> [--discard]               encerra: fecha o Space, remove o worktree (a branch fica)
+  hh lane close <id> --purge [--discard] [--force-unpushed]   (usuário, nunca agente) encerra e exclui:
+             mata antes os terminais da esteira (visíveis ou não), apaga a branch local e move lanes/<id>/
+             para a ~/.Trash
+             (id e branch livres). Remoto/PR/issue não são tocados; commits não enviados pedem --force-unpushed
+             --dry-run: mesmo JSON sem agir (contagens + blocked_by), exit 0. Erro: JSON {ok:false,error,code} no stdout
+  hh lane preview <id> [--discard] [--force-unpushed] [--cwd D]   = close --purge --dry-run (liberado a agentes)
+  hh lane set [--title T] [--url U] [--source linear|jira|none] [--lane ID]   (piloto, após ler a issue)
+  hh lanes [--json] [--cwd D]                  esteiras do repo (abertas primeiro)
+  hh stage <etapa> [--note "..."] [--lane ID]  etapas: entender plano implementar revisar testar pronto-pr
+             plano exige <lanes>/<id>/plano.md não vazio; implementar+ exigem o plano aprovado (e intacto)
+  hh lane approve [<id>] [--sha S] [--note "..."]   (usuário, nunca agente) aprova o plano.md e avisa o
+             piloto; --sha = sha256 do plano lido (recusa se o arquivo mudou)
+  hh pilot --lane <id> [--space S]             piloto da esteira (aba piloto-<id>, env HH_LANE)
+
+Renovar piloto (contexto grande; [--lane ID] para o piloto de uma esteira; [--cwd D] fora do Space):
+  hh pilot --renew                 recusa se o piloto tem workers vivos; senão pede a ele ([RENOVAR]) a parte
+                                   dele do handoff → {state:"asked"}
+  hh pilot --renew --go [--no-focus]   grava .herdr/handoff.md (parte do piloto + mecânica, ≤4k) e abre o
+                                   piloto novo ao lado (sem a parte do piloto: "só mecânico")
+  hh pilot --ack                   (piloto novo) fecha o antigo e imprime a sessão dele (claude --resume)
+  hh pilot --ctx                   {tokens, pct, model} da última chamada do piloto
+  Com HH_LANE no ambiente: spawn/argv/done usam a missão e os runs da esteira.
+  HH_WORKTREES_DIR sobrepõe worktrees.directory do settings.json do app (testes).
+"""
+import argparse, json, os, random, string, subprocess, sys
+
+HOME = os.path.expanduser("~")
+# o mod do Herdr pode chamar o hh com um PATH curto
+os.environ["PATH"] = os.pathsep.join([os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin",
+                                      "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+GLOBAL = os.path.join(HOME, ".config/herdr-core/harness.json")
+ROLES_DIR = os.path.join(HOME, ".config/herdr-core/harness/roles")
+TEMPLATES = os.path.join(HOME, ".config/herdr-core/templates")
+STATE = os.path.join(HOME, ".local/state/hh")
+LEDGER = os.path.join(STATE, "crew.jsonl")           # um registro por worker/piloto aberto pelo hh
+USAGE_CACHE = os.path.join(STATE, "usage-cache.json")
+SESSIONS = os.path.join(HOME, ".claude/herdr-sessions")  # gravado pela status line do Claude
+FIELDS = {"provider", "model", "effort", "permission", "readonly", "skills", "description"}
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+WORKER_TOOLS = ["Bash(hh done:*)"]
+# Worker é proibido (regra do harness) de abrir agentes/subagentes: negar as ferramentas tira as
+# listagens delas do prompt de toda chamada (piso 53.2k → 42.2k tok, medido em 2026-11-29).
+# --strict-mcp-config e --exclude-dynamic-system-prompt-sections
+# foram medidos e não baixaram o piso (−0.1k e 0): ficaram de fora.
+WORKER_DENY = ["Agent", "Workflow"]
+PILOT_TOOLS = ["Bash(hh spawn:*)", "Bash(hh config:*)", "Bash(hh add:*)", "Bash(hh set:*)", "Bash(hh skills:*)",
+               "Bash(hh reset:*)", "Bash(hh rm-role:*)", "Bash(hh accounts:*)", "Bash(hc wait:*)", "Bash(hc read:*)",
+               "Bash(hc send:*)", "Bash(hc ls:*)", "Bash(hc get:*)", "Bash(hc kill:*)",
+               "Bash(hc rm:*)", "Bash(hc interrupt:*)", "Bash(hh stage:*)", "Bash(hh lane set:*)",
+               "Bash(hh pilot --renew:*)", "Bash(hh pilot --ack:*)", "Bash(hh pilot --ctx:*)"]
+STAGES = ["entender", "plano", "implementar", "revisar", "testar", "pronto-pr"]   # "encerrada" só no close
+GATED = STAGES[2:]   # só com o plano.md aprovado pelo usuário (hh lane approve); ver plan_block
+APPROVE_DENY = ["Bash(hh lane approve:*)",   # nenhum agente aprova o plano (o comando também recusa)
+                "Bash(hh lane close *--purge*)"]   # nem exclui esteira (o comando também recusa)
+LANE_RE = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PERMS = ["auto", "acceptEdits", "manual", "dontAsk", "plan", "bypassPermissions"]
+
+
+PURGE = None   # durante o --purge: o que já foi feito; o erro sai também em JSON no stdout (SPEC D12)
+
+
+def die(msg, code=None):
+    print(json.dumps({"error": msg}, ensure_ascii=False), file=sys.stderr)
+    if PURGE is not None:
+        print(json.dumps({"ok": False, "error": msg, "code": code or "error", "done": PURGE}, ensure_ascii=False))
+    sys.exit(1)
+
+
+class Refused(Exception):
+    """Recusa sem efeito colateral (o chamador decide: die ou blocked_by do --dry-run)."""
+    def __init__(self, msg, code):
+        super().__init__(msg)
+        self.code = code
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as e:
+        die(f"JSON inválido em {path}: {e}")
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def space_root(cwd):
+    cwd = os.path.abspath(os.path.expanduser(cwd or os.getcwd()))
+    if not os.path.isdir(cwd):
+        die(f"pasta não existe: {cwd}")
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd,
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else cwd
+
+
+def space_file(root):
+    return os.path.join(root, ".herdr", "harness.json")
+
+
+def main_repo(path):
+    """Checkout principal do repo de `path` (pai do --git-common-dir) e o git-common-dir; None fora do git."""
+    if not path or not os.path.isdir(path):
+        return None
+    r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=path,
+                       capture_output=True, text=True)
+    common = r.stdout.strip()
+    if r.returncode != 0 or not common:
+        return None
+    return (common[:-5] if common.endswith("/.git") else common), common
+
+
+def harness_root(root):
+    """Onde fica o .herdr/ que vale para `root`: o próprio; num worktree sem .herdr/, o do repo principal."""
+    if os.path.isdir(os.path.join(root, ".herdr")):
+        return root
+    m = main_repo(root)
+    if m and os.path.realpath(m[0]) != os.path.realpath(root) and os.path.isdir(os.path.join(m[0], ".herdr")):
+        return m[0]
+    return root
+
+
+def herdr_root(cwd):
+    return harness_root(space_root(cwd))
+
+
+def hr(conf):
+    return conf.get("harness_root", conf["root"])
+
+
+def resolve(cwd):
+    root = space_root(cwd)
+    hroot = harness_root(root)
+    g, s = load(GLOBAL), load(space_file(hroot))
+    roles, removed = {}, []
+    for name, cfg in (g.get("roles") or {}).items():
+        roles[name] = dict(cfg, source="global", overrides=[])
+    for name, cfg in (s.get("roles") or {}).items():
+        if cfg is None:  # papel removido neste Space
+            if roles.pop(name, None) is not None:
+                removed.append(name)
+            continue
+        base = roles.get(name, {"source": "space", "overrides": []})
+        merged = dict(base)
+        merged.update(cfg)
+        merged["source"] = "space" if base.get("source") == "space" else "global"
+        merged["overrides"] = sorted(set(cfg) & FIELDS)
+        roles[name] = merged
+    visible = s.get("visible", g.get("visible", True))
+    out = {"root": root, "global_file": GLOBAL, "space_file": space_file(hroot),
+           "space_exists": os.path.exists(space_file(hroot)), "scope": "space",
+           "visible": visible, "visible_override": "visible" in s,
+           "roles": roles, "removed": removed}
+    if hroot != root:   # worktree usando o harness do repo principal
+        out["harness_root"] = hroot
+    lane = os.environ.get("HH_LANE")
+    if lane:
+        out["lane"] = lane
+    return out
+
+
+def global_view(cwd):
+    """Só o harness global (o mesmo em qualquer Space), no formato de resolve().
+    Inclui o que o Space de `cwd` faz por cima, só como informação."""
+    root = space_root(cwd)
+    hroot = harness_root(root)
+    g, s = load(GLOBAL), load(space_file(hroot))
+    roles = {n: dict(c, source="global", overrides=[]) for n, c in (g.get("roles") or {}).items()}
+    sroles = s.get("roles") or {}
+    return {"root": root, "global_file": GLOBAL, "space_file": space_file(hroot),
+            "space_exists": os.path.exists(space_file(hroot)), "scope": "global",
+            "visible": g.get("visible", True), "visible_override": "visible" in s,
+            "roles": roles, "removed": [],
+            "space_only": [n for n, c in sroles.items() if c is not None and n not in roles],
+            "space_hidden": [n for n, c in sroles.items() if c is None and n in roles],
+            "space_overrides": {n: sorted(set(c) & FIELDS) for n, c in sroles.items()
+                                if c and n in roles and set(c) & FIELDS}}
+
+
+def instructions(root, role):
+    for p in (os.path.join(root, ".herdr", "roles", role + ".md"),
+              os.path.join(ROLES_DIR, role + ".md")):
+        if os.path.exists(p):
+            with open(p) as f:
+                return f.read().strip()
+    return f"# Papel: {role.upper()}\nFaça a tarefa recebida dentro do escopo."
+
+
+def hc_json(args):
+    r = subprocess.run(["hc"] + args, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def read_text(path, limit=None):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            t = f.read().strip()
+    except OSError:
+        return None
+    return t[:limit] if limit else t
+
+
+def system_prompt(conf, role, name, parent, lane=None):
+    """lane: (id, pasta da lane, state) quando o agente trabalha numa esteira."""
+    cfg = conf["roles"][role]
+    root, hroot = conf["root"], hr(conf)
+    if role == "pilot":
+        parts = [f"Você é o PILOTO do harness do Herdr neste Space (raiz `{root}`). "
+                 "Seu comportamento está na skill `herdr-pilot`: siga-a. Se ela ainda não foi "
+                 "carregada nesta conversa, carregue-a antes de qualquer outra ação."]
+        rules = os.path.join(hroot, ".herdr", "roles", "pilot.md")
+        if os.path.exists(rules):
+            with open(rules) as f:
+                parts.append("## Regras deste Space (valem por cima da skill)\n" + f.read().strip())
+        if lane:
+            lid, ldir, st = lane
+            parts.append(
+                f"## Esteira {lid}\n"
+                f"Você pilota a esteira `{lid}` ({st.get('title') or lid}): branch `{st.get('branch')}`, "
+                f"base `{st.get('base')}`, worktree `{st.get('worktree')}`. Estado em "
+                f"`{os.path.join(ldir, 'state.json')}`; etapa atual: {st.get('stage')}.\n"
+                "- Avance (ou volte) a etapa com `hh stage <etapa> [--note \"...\"]`: "
+                + " → ".join(STAGES) + ". Pare em pronto-pr.\n"
+                f"- Em entender, escreva o plano em `{os.path.join(ldir, 'plano.md')}` (objetivo, arquivos, "
+                "passos, testes, riscos), rode `hh stage plano` e PARE: diga ao usuário onde está o plano e que "
+                f"ele aprova pelo botão Aprovar na tripulação ou com `hh lane approve {lid}`. Você nunca aprova "
+                "(o hh recusa) e 'aprovado' no chat não vale: aponte o botão/comando.\n"
+                "- Sem o plano aprovado o hh recusa `hh stage implementar|revisar|testar|pronto-pr` e `hh spawn` "
+                "de papel não-readonly; mudar o plano.md depois de aprovado pede nova aprovação. "
+                "Ao receber [PLANO APROVADO], siga para implementar.\n"
+                + ("- Depois de ler a issue, `hh lane set --title \"...\" --url \"...\" --source linear|jira`.\n"
+                   if task_source(lane_main(ldir), st) else   # sem conector: não fala de issue
+                   "- Quando souber a tarefa, dê um título curto à esteira com `hh lane set --title \"...\"`.\n")
+                + "- Sem push e sem PR; não encerre a esteira (isso é do usuário).\n"
+                "### Missão da esteira\n" + (read_text(os.path.join(ldir, "mission.md")) or "(sem mission.md)"))
+        return "\n\n".join(parts)
+    parts = [instructions(hroot, role)]
+    if lane:
+        text = read_text(os.path.join(lane[1], "mission.md"), 1500)
+        if text:
+            parts.append(f"## Missão atual (da esteira {lane[0]})\n" + text)
+    else:
+        text = read_text(os.path.join(hroot, ".herdr", "mission.md"), 1500)
+        if text is not None:
+            parts.append("## Missão atual (do piloto)\n" + text)
+    if cfg.get("skills"):
+        parts.append("Skills deste papel: ANTES de começar a tarefa, carregue cada uma com a "
+                     "ferramenta Skill e siga-as: " + ", ".join(cfg["skills"]) + ".")
+    parts.append(
+        "## Regras do harness\n"
+        f"- Você é o worker `{name}` (papel {role}). Fique no escopo do briefing.\n"
+        "- NÃO abra outros agentes (nada de `hc run`/`hh spawn` com agentes, nem subagentes).\n"
+        "- Ao terminar OU travar, entregue com UM comando (ele grava o arquivo e avisa quem "
+        "te chamou; é o canal oficial deste harness):\n"
+        "  `hh done \"<resumo em 1–3 linhas>\" <<'HHEOF'` + resultado completo + `HHEOF`\n"
+        "  Travou? `hh done --blocked \"<o que falta>\"`.\n"
+        "- Seja econômico: grep antes de ler, leia trechos, respostas curtas.")
+    return "\n\n".join(parts)
+
+
+def build_argv(conf, role, name, task, parent, session=None, account=None, lane=None):
+    if role not in conf["roles"]:
+        die(f"papel desconhecido: {role}. Papéis: {', '.join(conf['roles'])}")
+    cfg = conf["roles"][role]
+    provider = cfg.get("provider", "claude")
+    if provider != "claude":
+        die(f"provedor '{provider}' ainda não suportado (só claude por enquanto)")
+    env = ["env"]
+    if account:   # (id, pasta): fora da padrão, a conta vai pelo CLAUDE_CONFIG_DIR
+        env += ["-u", "CLAUDE_CONFIG_DIR", f"HH_ACCOUNT={account[0]}"]
+        if not is_default(account[1]):
+            env.append(f"CLAUDE_CONFIG_DIR={account[1]}")
+    env += [f"HH_NAME={name}", f"HH_ROLE={role}", f"HH_ROOT={conf['root']}"]
+    if parent:
+        env.append(f"HH_PARENT={parent}")
+    if lane:
+        env.append(f"HH_LANE={lane[0]}")
+    argv = env + ["claude", "--model", cfg.get("model", "sonnet")]
+    if cfg.get("effort"):
+        argv += ["--effort", cfg["effort"]]
+    if cfg.get("permission"):
+        argv += ["--permission-mode", cfg["permission"]]
+    allowed = PILOT_TOOLS if role == "pilot" else WORKER_TOOLS
+    argv += ["--allowedTools", ",".join(allowed)]
+    denied = (["Edit", "Write", "NotebookEdit"] if cfg.get("readonly") else []) \
+        + ([] if role == "pilot" else WORKER_DENY) + APPROVE_DENY
+    if denied:
+        argv += ["--disallowedTools", ",".join(denied)]
+    argv += ["--append-system-prompt", system_prompt(conf, role, name, parent, lane)]
+    argv += ["-n", name]
+    if session:
+        argv += ["--session-id", session]
+    if role == "pilot":
+        extra = [k for k in cfg.get("skills") or [] if k != "herdr-pilot"]
+        if lane and not task:
+            task = (f"esteira {lane[0]} ({lane[2].get('title') or lane[0]}); siga a missão da esteira "
+                    f"(seção Esteira do system prompt), a partir da etapa {lane[2].get('stage')}.")
+        argv.append("Carregue a skill herdr-pilot (ferramenta Skill) e siga-a como piloto deste Space. "
+                    + (f"Carregue também: {', '.join(extra)}. " if extra else "")
+                    + (f"Missão: {task}" if task else "Ainda sem missão: faça o passo 0 e me pergunte a missão."))
+    elif task:
+        task += "\n\n(Entregue com `hh done` ao terminar ou travar, como nas regras do harness.)"
+        argv.append(task)
+    return argv
+
+
+def ledger_add(rec):
+    os.makedirs(STATE, exist_ok=True)
+    with open(LEDGER, "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def ledger():
+    out = []
+    try:
+        with open(LEDGER) as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def session_of(addr, led=None):
+    """Sessão do Claude que roda no terminal: registro do hh, senão a status line."""
+    for r in reversed(led if led is not None else ledger()):
+        if r.get("address") == addr and r.get("session"):
+            return r["session"]
+    try:
+        with open(os.path.join(SESSIONS, addr + ".json")) as f:
+            return json.load(f).get("session_id")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+# ---------- contas do Claude ----------
+# Cada conta é uma pasta de config do Claude Code (CLAUDE_CONFIG_DIR) com login próprio no Keychain.
+# A ordem em harness.json "accounts" é a prioridade: a 1ª é a principal. Ao abrir um agente,
+# usa a primeira conta com semanal < switch_at (padrão 95%) e sessão (5h) não esgotada.
+DEFAULT_DIR = os.path.join(HOME, ".claude")
+ACCOUNTS_HOME = os.path.join(HOME, ".claude-contas")
+ACC_CACHE = os.path.join(STATE, "accounts-cache.json")
+ACC_TTL = 90                      # s: idade máxima do uso guardado antes de pedir de novo à API
+SHARED_LINKS = ["settings.json", "skills", "agents", "plugins", "projects", "commands", "output-styles",
+                "hooks", "CLAUDE.md", "keybindings.json", "statusline-herdr.sh"]
+SEED_KEYS = ["hasCompletedOnboarding", "lastOnboardingVersion", "installMethod", "autoUpdates",
+             "autoUpdatesProtectedForNative", "projects", "githubRepoPaths", "lastReleaseNotesSeen",
+             "hasSeenAutoModeEntryWarning", "hasResetAutoModeOptInForDefaultOffer", "hasSeenAutoDefaultNotice",
+             "hasSeenAutoModeOutsideReadPrompt", "hasCompletedClaudeInChromeOnboarding",
+             "claudeInChromeDefaultEnabled", "hasSeenTasksHint", "theme", "editorMode"]
+ACC_RE = __import__("re").compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+
+
+def norm_dir(d):
+    import unicodedata
+    return unicodedata.normalize("NFC", os.path.abspath(os.path.expanduser(d or DEFAULT_DIR)))
+
+
+def is_default(d):
+    return norm_dir(d) == norm_dir(DEFAULT_DIR)
+
+
+def accounts_conf(cwd=None):
+    """Contas na ordem que vale para o Space de `cwd` (sem cwd: a ordem global).
+    O Space só reordena (harness.json "accounts_order"); as contas e os logins são globais.
+    Contas que o Space não citou entram depois, na ordem global."""
+    g = load(GLOBAL)
+    accs = g.get("accounts") or [{"id": "principal", "label": "Principal", "dir": "~/.claude"}]
+    switch_at = float(g.get("switch_at", 95))
+    if cwd is None:
+        return accs, switch_at
+    sp = load(space_file(herdr_root(cwd)))
+    order = [i for i in (sp.get("accounts_order") or []) if any(a["id"] == i for a in accs)]
+    if not order:
+        return accs, switch_at
+    by = {a["id"]: a for a in accs}
+    return [by[i] for i in order] + [a for a in accs if a["id"] not in order], switch_at
+
+
+def space_order(cwd):
+    return load(space_file(herdr_root(cwd))).get("accounts_order") or None
+
+
+def save_accounts(accs, switch_at=None):
+    g = load(GLOBAL)
+    g["accounts"] = accs
+    if switch_at is not None:
+        g["switch_at"] = switch_at
+    save(GLOBAL, g)
+
+
+def find_acc(accs, aid):
+    for i, a in enumerate(accs):
+        if a["id"] == aid:
+            return i
+    die(f"conta desconhecida: {aid}. Contas: {', '.join(a['id'] for a in accs)}")
+
+
+def keychain_service(d):
+    import hashlib
+    if is_default(d):
+        return "Claude Code-credentials"
+    return "Claude Code-credentials-" + hashlib.sha256(norm_dir(d).encode()).hexdigest()[:8]
+
+
+def read_creds(d):
+    r = subprocess.run(["security", "find-generic-password", "-s", keychain_service(d), "-w"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout).get("claudeAiOauth")
+    except json.JSONDecodeError:
+        return None
+
+
+def claude_env(d):
+    env = dict(os.environ)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if not is_default(d):
+        env["CLAUDE_CONFIG_DIR"] = norm_dir(d)
+    return env
+
+
+def acc_profile(d):
+    paths = [os.path.join(HOME, ".claude.json"), os.path.join(DEFAULT_DIR, ".claude.json")] if is_default(d) \
+        else [os.path.join(norm_dir(d), ".claude.json")]
+    for p in paths:
+        try:
+            with open(p) as f:
+                oa = json.load(f).get("oauthAccount") or {}
+            if oa.get("emailAddress"):
+                return {"email": oa.get("emailAddress"), "org": oa.get("organizationName")}
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def iso_ts(v):
+    if not v:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v if v < 1e12 else v / 1000)
+    from datetime import datetime
+    try:
+        return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def api_usage(token):
+    import urllib.request, urllib.error
+    req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+        "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-code/hh", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read()), None
+    except urllib.error.HTTPError as e:
+        return None, e.code
+    except Exception as e:  # rede, timeout
+        return None, str(e)[:80]
+
+
+def statusline_usage(d):
+    """Último uso que a status line do Claude gravou para esta conta (fallback quando a API falha)."""
+    try:
+        with open(os.path.join(norm_dir(d), "herdr-usage.json")) as f:
+            j = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    rl, now = j.get("rate_limits") or {}, __import__("time").time()
+
+    def lim(x):
+        x = x or {}
+        p, reset = x.get("used_percentage"), iso_ts(x.get("resets_at"))
+        if reset and reset < now:       # a janela já virou: zerou
+            p = 0
+        return {"pct": p, "resets_at": reset}
+    return {"five_hour": lim(rl.get("five_hour")), "seven_day": lim(rl.get("seven_day")),
+            "at": j.get("updated")}
+
+
+def fetch_account(a):
+    import time
+    d = a.get("dir") or DEFAULT_DIR
+    out = {"id": a["id"], "label": a.get("label") or a["id"], "dir": norm_dir(d), "default_dir": is_default(d),
+           "logged_in": False, "five_hour": None, "seven_day": None, "source": None, "error": None,
+           "at": int(time.time())}
+    out.update(acc_profile(d))
+    if not os.path.isdir(norm_dir(d)):
+        out["error"] = "pasta da conta não existe"
+        return out
+    cr = read_creds(d)
+    if not cr or not cr.get("accessToken"):
+        out["error"] = "sem login"
+        return out
+    out["logged_in"] = True
+    out["plan"] = cr.get("subscriptionType")
+    tier = cr.get("rateLimitTier") or ""
+    out["tier"] = tier.replace("default_claude_", "").replace("_", " ") or None
+    j, err = None, None
+    for attempt in range(2):
+        if (cr.get("expiresAt") or 0) / 1000 < time.time() + 60:
+            err = 401
+        else:
+            j, err = api_usage(cr["accessToken"])
+        if err != 401 or attempt:
+            break
+        # token vencido: o próprio Claude Code renova ao checar o status; relê o Keychain
+        subprocess.run(["claude", "auth", "status"], env=claude_env(d), capture_output=True, timeout=30)
+        cr = read_creds(d) or cr
+    if j:
+        def lim(x):
+            x = x or {}
+            return {"pct": x.get("utilization"), "resets_at": iso_ts(x.get("resets_at"))}
+        out.update(five_hour=lim(j.get("five_hour")), seven_day=lim(j.get("seven_day")), source="api")
+        return out
+    out["error"] = "login vencido: abra o Claude nesta conta" if err == 401 else f"uso indisponível ({err})"
+    sl = statusline_usage(d)
+    if sl:
+        out.update(five_hour=sl["five_hour"], seven_day=sl["seven_day"], source="statusline", at=sl["at"])
+    return out
+
+
+def choose(accs, usage, switch_at):
+    """Primeira conta (na ordem de prioridade) com semanal < switch_at e sessão não esgotada."""
+    by = {u["id"]: u for u in usage}
+    ok, skipped = [], []
+    for a in accs:
+        u = by.get(a["id"]) or {}
+        name = a.get("label") or a["id"]
+        if not u.get("logged_in"):
+            skipped.append(f"{name} sem login")
+            continue
+        ok.append(u)
+        w = (u.get("seven_day") or {}).get("pct")
+        s = (u.get("five_hour") or {}).get("pct")
+        if w is not None and w >= switch_at:
+            skipped.append(f"{name} com semanal {w:g}%")
+            continue
+        if s is not None and s >= 100:
+            skipped.append(f"{name} com sessão esgotada")
+            continue
+        why = "principal" if a is accs[0] else "pulou: " + "; ".join(skipped)
+        if w is None:
+            why += " (uso desconhecido)"
+        return a["id"], why
+    if ok:  # todas no limite: a que tem mais semanal sobrando
+        best = min(ok, key=lambda u: (u.get("seven_day") or {}).get("pct") or 0)
+        return best["id"], "todas no limite: a com menor uso semanal"
+    return accs[0]["id"], "nenhuma conta com login: usando a principal"
+
+
+def accounts_state(refresh=False, max_age=ACC_TTL, cwd=None):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    gaccs, switch_at = accounts_conf()
+    accs, _ = accounts_conf(cwd or os.getcwd())
+    try:
+        with open(ACC_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    ids = sorted(a["id"] for a in gaccs)          # o cache é do uso de cada conta, não da ordem
+    fresh = (not refresh and cache.get("ids") == ids and time.time() - cache.get("updated", 0) < max_age)
+    if fresh:
+        by = {u["id"]: u for u in cache["accounts"]}
+    else:
+        with ThreadPoolExecutor(max_workers=max(1, len(gaccs))) as ex:
+            by = {u["id"]: u for u in ex.map(fetch_account, gaccs)}
+        cache = {"updated": int(time.time()), "ids": ids, "accounts": list(by.values())}
+        os.makedirs(STATE, exist_ok=True)
+        with open(ACC_CACHE + ".tmp", "w") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(ACC_CACHE + ".tmp", ACC_CACHE)
+    for a in gaccs:   # rótulo/pasta atuais (o cache pode ser de antes de um rename)
+        by[a["id"]].update(label=a.get("label") or a["id"])
+    usage = [dict(by[a["id"]]) for a in accs]
+    pick, why = choose(accs, usage, switch_at)
+    for i, u in enumerate(usage):
+        u["principal"] = i == 0
+        u["priority"] = i + 1
+    so = space_order(cwd or os.getcwd())
+    return {"updated": cache["updated"], "switch_at": switch_at, "root": space_root(cwd),
+            "order_source": "space" if so else "global",
+            "global_order": [a["id"] for a in gaccs], "space_order": so,
+            "accounts": usage, "pick": pick, "pick_reason": why}
+
+
+def pick_account(cwd=None):
+    """Conta para um agente que vai abrir agora no Space de `cwd`: (id, dir, motivo)."""
+    st = accounts_state(cwd=cwd)
+    u = next(x for x in st["accounts"] if x["id"] == st["pick"])
+    return u["id"], u["dir"], st["pick_reason"]
+
+
+def cmd_accounts(a):
+    print(json.dumps(accounts_state(refresh=a.refresh, cwd=a.cwd), ensure_ascii=False))
+
+
+def prepare_dir(d):
+    """Pasta nova de conta: compartilha settings/skills/agentes/plugins/projetos com ~/.claude
+    (symlinks) e já marca o onboarding como feito, para o piloto não parar em telas de boas-vindas."""
+    os.makedirs(d, exist_ok=True)
+    for n in SHARED_LINKS:
+        src, dst = os.path.join(DEFAULT_DIR, n), os.path.join(d, n)
+        if os.path.exists(src) and not os.path.lexists(dst):
+            os.symlink(src, dst)
+    cfg = os.path.join(d, ".claude.json")
+    if not os.path.exists(cfg):
+        base = load(os.path.join(HOME, ".claude.json"))
+        save(cfg, {k: base[k] for k in SEED_KEYS if k in base})
+
+
+def open_login_tab(acc):
+    d = norm_dir(acc["dir"])
+    q = __import__("shlex").quote
+    env = "" if is_default(d) else f"export CLAUDE_CONFIG_DIR={q(d)}; "
+    script = (f"{env}echo 'Login da conta \"{acc.get('label') or acc['id']}\" do Claude.'; "
+              "echo 'No navegador, entre com a conta certa (saia da outra antes, se precisar).'; echo; "
+              "claude auth login --claudeai && echo && echo 'Pronto: login feito. Pode fechar esta aba.' "
+              "|| echo 'Login não concluído.'; read -k1 '?Tecle algo para fechar.'")
+    r = subprocess.run(["herdr-app", "do", "tab.new", "--name", f"login {acc['id']}", "--folder", HOME,
+                        "--argv", json.dumps(["zsh", "-lc", script])], capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def cmd_account(a):
+    accs, switch_at = accounts_conf()
+    op = a.op
+    if op == "add":
+        aid = (a.id or "").lower()
+        if not ACC_RE.match(aid):
+            die("id da conta: 1–24 caracteres, a-z 0-9 - _")
+        if any(x["id"] == aid for x in accs):
+            die(f"a conta '{aid}' já existe")
+        d = norm_dir(a.dir) if a.dir else os.path.join(ACCOUNTS_HOME, aid)
+        if not is_default(d):
+            prepare_dir(d)
+        acc = {"id": aid, "label": a.label or aid, "dir": d.replace(HOME, "~", 1)}
+        accs.append(acc)
+        save_accounts(accs)
+        opened = a.login and open_login_tab(acc)
+        print(json.dumps({"ok": True, "account": acc, "login_tab": bool(opened)}, ensure_ascii=False))
+        return
+    if op == "switch-at":
+        v = float(a.id)
+        if not 50 <= v <= 100:
+            die("switch-at entre 50 e 100")
+        save_accounts(accs, v)
+        print(json.dumps({"ok": True, "switch_at": v}))
+        return
+    if op == "reset":   # o Space volta a seguir a ordem global
+        path = space_file(herdr_root(a.cwd))
+        data = load(path)
+        if data.pop("accounts_order", None) is not None:
+            save(path, data)
+        print(json.dumps({"ok": True, "file": path}))
+        return
+    if op in ("principal", "up", "down") and a.scope == "space":
+        accs, _ = accounts_conf(a.cwd or os.getcwd())
+    i = find_acc(accs, a.id)
+    if op == "login":
+        if not is_default(accs[i]["dir"]):
+            prepare_dir(norm_dir(accs[i]["dir"]))
+        print(json.dumps({"ok": open_login_tab(accs[i])}))
+        return
+    if op == "principal":
+        accs.insert(0, accs.pop(i))
+    elif op in ("up", "down"):
+        j = i - 1 if op == "up" else i + 1
+        if 0 <= j < len(accs):
+            accs[i], accs[j] = accs[j], accs[i]
+    if op in ("principal", "up", "down") and a.scope == "space":
+        path = space_file(herdr_root(a.cwd))
+        data = load(path)
+        data["accounts_order"] = [x["id"] for x in accs]
+        save(path, data)
+        print(json.dumps({"ok": True, "file": path, "accounts_order": data["accounts_order"]}, ensure_ascii=False))
+        return
+    if op == "label":
+        accs[i]["label"] = a.value or accs[i]["id"]
+    elif op == "rm":
+        if len(accs) == 1:
+            die("precisa sobrar ao menos uma conta")
+        accs.pop(i)   # a pasta e o login ficam; só sai do rodízio
+    save_accounts(accs)
+    try:
+        os.remove(ACC_CACHE)   # a escolha muda com a ordem
+    except OSError:
+        pass
+    print(json.dumps({"ok": True, "accounts": accs}, ensure_ascii=False))
+
+
+def default_name(role):
+    return role + "-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=3))
+
+
+def one_line(s, limit=80):
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
+
+
+def brief_labels(root, task, lane=None):
+    """harness.task = linha 'Objetivo:' do briefing (senão a 1ª linha); harness.mission = H1 de mission.md
+    (da esteira, com lane); harness.lane = id da esteira."""
+    lines = [l.strip() for l in (task or "").splitlines() if l.strip()]
+    goal = next((l for l in lines if l.lower().startswith("objetivo:")), None)
+    text = goal.split(":", 1)[1].strip() if goal else (lines[0] if lines else "")
+    out = [f"harness.task={one_line(text)}"] if text else []
+    out += mission_labels(os.path.join(lane[1], "mission.md") if lane
+                          else os.path.join(root, ".herdr", "mission.md"))
+    if lane:
+        out.append(f"harness.lane={lane[0]}")
+    return out
+
+
+def mission_labels(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            h1 = next((l[2:].strip() for l in f if l.startswith("# ")), "")
+    except OSError:
+        h1 = ""
+    return [f"harness.mission={one_line(h1)}"] if h1 else []
+
+
+def env_lane(*where):
+    """Esteira do ambiente (HH_LANE), procurada no repo de cada pasta em `where`."""
+    lid = os.environ.get("HH_LANE")
+    return lane_ctx(lid, *where, safe_cwd(), os.environ.get("HH_ROOT")) if lid else None
+
+
+def cmd_spawn(a):
+    conf = resolve(a.cwd)
+    name = a.name or default_name(a.role)
+    parent = os.environ.get("HC_TERMINAL_ID")
+    task = " ".join(a.task).strip()
+    if not task:
+        die("passe a tarefa: hh spawn <papel> \"tarefa\"")
+    lane = env_lane(a.cwd, conf["root"])
+    if lane and a.role in conf["roles"] and not conf["roles"][a.role].get("readonly"):   # pilot incluso
+        why = plan_block(lane[1], lane[2])
+        if why:
+            with lane_lock(lane[1]):   # como no stage: grava o sha novo para a UI mostrar "reaprovar"
+                st = locked_state(lane[1])
+                if sync_plan_sha(lane[1], st):
+                    save_state(lane[1], st)
+            die(f"esteira {lane[0]}: {why}. Antes disso só papéis readonly podem ser abertos.")
+    os.makedirs(os.path.join(lane[1], "runs") if lane else os.path.join(hr(conf), ".herdr", "runs"),
+                exist_ok=True)
+    session = str(__import__("uuid").uuid4())
+    acc = pick_account(conf["root"])
+    argv = build_argv(conf, a.role, name, task, parent, session, acc, lane)
+    show = conf["visible"] if a.show is None else a.show
+    rc = conf["roles"][a.role]
+    labels = [f"harness.role={a.role}", f"harness.root={conf['root']}",
+              f"harness.model={rc.get('model', '')}", f"harness.effort={rc.get('effort', '')}",
+              f"harness.session={session}", f"harness.account={acc[0]}"]
+    labels += brief_labels(hr(conf), task, lane)
+    if show and parent:
+        me = hc_json(["get", parent, "--json"]) or {}
+        lb = me.get("labels") or {}
+        if lb.get("herdr.space") and lb.get("herdr.tab"):
+            labels += [f"herdr.space={lb['herdr.space']}", f"herdr.tab={lb['herdr.tab']}"]
+    cmd = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", a.cwd or conf["root"]]
+    for l in labels:
+        cmd += ["--label", l]
+    r = subprocess.run(cmd + ["--"] + argv, capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    if r.returncode == 0:
+        try:
+            addr = json.loads(r.stdout).get("address")
+        except (json.JSONDecodeError, AttributeError):
+            addr = None
+        rec = {"ts": int(__import__("time").time()), "address": addr, "name": name,
+               "role": a.role, "model": rc.get("model"), "root": conf["root"],
+               "session": session, "parent": parent, "account": acc[0],
+               "parent_session": session_of(parent) if parent else None}
+        if lane:
+            rec["lane"] = lane[0]
+        ledger_add(rec)
+    sys.exit(r.returncode)
+
+
+def cmd_argv(a):
+    conf = resolve(a.cwd)
+    name = a.name or ("pilot" if a.role == "pilot" else default_name(a.role))
+    task = " ".join(a.task).strip()
+    lane = env_lane(a.cwd, conf["root"])
+    print(json.dumps(build_argv(conf, a.role, name, task, os.environ.get("HC_TERMINAL_ID"), lane=lane)))
+    if a.role != "pilot":   # labels no stderr: o stdout continua JSON puro
+        for l in brief_labels(hr(conf), task, lane):
+            print("# label " + l, file=sys.stderr)
+
+
+def open_pilot(conf, name, task, space=None, lane=None, focus=True, extra_labels=()):
+    """Abre o piloto numa aba nova. Devolve (resultado do herdr-app, terminal ou None)."""
+    session = str(__import__("uuid").uuid4())
+    acc = pick_account(conf["root"])
+    argv = build_argv(conf, "pilot", name, task, None, session, acc, lane)
+    cmd = ["herdr-app", "do", "tab.new", "--name", name, "--folder", conf["root"],
+           "--argv", json.dumps(argv)]
+    if space:
+        cmd += ["--space", space]
+    if not focus:
+        cmd += ["--focus", "false"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        term = json.loads(r.stdout).get("terminal")
+    except (json.JSONDecodeError, AttributeError):
+        term = None
+    if r.returncode == 0 and term:
+        pc = conf["roles"]["pilot"]
+        labels = ["harness.role=pilot", f"harness.root={conf['root']}",
+                  f"harness.model={pc.get('model', '')}",
+                  f"harness.effort={pc.get('effort', '')}", f"harness.session={session}",
+                  f"harness.account={acc[0]}", f"harness.account_reason={acc[2]}"]
+        if lane:
+            st = lane[2]
+            labels += [f"harness.lane={lane[0]}", f"harness.stage={st.get('stage') or ''}",
+                       f"harness.branch={st.get('branch') or ''}"]
+            labels += mission_labels(os.path.join(lane[1], "mission.md"))
+        labels += list(extra_labels)
+        subprocess.run(["hc", "label", term] + labels, capture_output=True)
+        rec = {"ts": int(__import__("time").time()), "address": term, "name": name,
+               "role": "pilot", "model": pc.get("model"), "root": conf["root"],
+               "session": session, "parent": None, "parent_session": None,
+               "account": acc[0], "account_reason": acc[2]}
+        if lane:
+            rec["lane"] = lane[0]
+        ledger_add(rec)
+    return r, term
+
+
+def cmd_pilot(a):
+    if a.ack or a.ctx or a.renew or a.go:
+        if a.task:
+            die("--renew/--go/--ack/--ctx não levam missão")
+        if a.go and not a.renew:
+            die("use hh pilot --renew --go")
+        return cmd_pilot_ack(a) if a.ack else cmd_pilot_ctx(a) if a.ctx else \
+            cmd_renew_go(a) if a.go else cmd_renew_ask(a)
+    lane, cwd = None, a.cwd
+    if a.lane:
+        lane = lane_ctx(a.lane, a.cwd, os.getcwd())
+        if lane[2].get("closed_at") or lane[2].get("stage") == "encerrada":
+            die(f"a esteira {lane[0]} está encerrada")
+        cwd = lane[2].get("worktree")
+        if not cwd or not os.path.isdir(cwd):
+            die(f"o worktree da esteira {lane[0]} não existe: {cwd}")
+    space = a.space
+    if lane and not space:
+        # sem --space, o tab.new cai no Space mostrado (ex.: o do repo principal): o piloto vai para o Space da esteira
+        sps = spaces_in(cwd)
+        exact = [s for s in sps if os.path.realpath(s.get("folder") or "") == os.path.realpath(cwd)]
+        space = ((exact or sps)[-1]["id"]) if sps else None
+        if not space:
+            print(f"# aviso: não achei o Space da esteira {lane[0]} ({cwd}); o piloto abre no Space atual",
+                  file=sys.stderr)
+    conf = resolve(cwd)
+    name = a.name or (f"piloto-{lane[0]}" if lane else "piloto")
+    r, _ = open_pilot(conf, name, " ".join(a.task).strip(), space, lane, focus=not a.no_focus)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+
+
+# ---------- esteiras (lanes) ----------
+# Uma esteira = uma tarefa com worktree, Space, piloto e branch próprios. Fonte da verdade em
+# <repo principal>/.herdr/lanes/<id>/state.json (fora do worktree: sobrevive ao encerrar e não entra no diff).
+
+def now_iso():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git(args, cwd):
+    return subprocess.run(["git"] + args, cwd=cwd, capture_output=True, text=True)
+
+
+def first_line(r):
+    """A linha que explica a falha (fatal:/error: do git), senão a última."""
+    lines = [l.strip() for l in (r.stderr or r.stdout or "").splitlines() if l.strip()] or ["falhou"]
+    return next((l for l in lines if l.startswith(("fatal:", "error:"))), lines[-1])
+
+
+def lanes_dir(main):
+    return os.path.join(main, ".herdr", "lanes")
+
+
+def safe_cwd():
+    try:
+        return os.getcwd()
+    except OSError:   # a pasta atual pode ter sido apagada
+        return None
+
+
+def read_state(path):
+    """state.json da esteira; ValueError se ilegível."""
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"state.json ilegível em {path}: {e}")
+    if not isinstance(st, dict):
+        raise ValueError(f"state.json ilegível em {path}: não é um objeto")
+    return st
+
+
+def lane_ctx(lid, *where, need=True):
+    """(id, pasta da esteira, state) procurando no repo principal de cada pasta em `where`."""
+    if not lid or not LANE_RE.match(lid):
+        if not need:
+            return None
+        die(f"id de esteira inválido: {lid!r}")
+    tried = []
+    for w in where:
+        if not w:
+            continue
+        m = main_repo(os.path.abspath(os.path.expanduser(w)))
+        if not m or m[0] in tried:
+            continue
+        tried.append(m[0])
+        d = os.path.join(lanes_dir(m[0]), lid)
+        if os.path.exists(os.path.join(d, "state.json")):
+            try:
+                return lid, d, read_state(os.path.join(d, "state.json"))
+            except (OSError, ValueError) as e:
+                if not need:
+                    return None
+                die(str(e))
+    if need:
+        die(f"esteira {lid} não encontrada" + (f" em {', '.join(lanes_dir(t) for t in tried)}" if tried
+                                                 else ": rode dentro do repositório git dela (ou --cwd)"))
+    return None
+
+
+def lane_main(ldir):
+    return os.path.dirname(os.path.dirname(os.path.dirname(ldir)))
+
+
+class lane_lock:
+    """Lock exclusivo da esteira (lanes/<id>/.lock) durante ler→mudar→gravar o state.json."""
+    def __init__(self, ldir):
+        self.path = os.path.join(ldir, ".lock")
+
+    def __enter__(self, timeout=15):
+        import fcntl, time
+        self.f = open(self.path, "a")
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    self.f.close()
+                    die("esteira ocupada por outro comando; tente de novo")
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        import fcntl
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def locked_state(ldir):
+    """Relê o state.json já dentro do lock (o que veio de lane_ctx pode estar velho)."""
+    try:
+        return read_state(os.path.join(ldir, "state.json"))
+    except (OSError, ValueError) as e:
+        die(str(e))
+
+
+def save_state(ldir, st):
+    """Grava atômico com tmp único no mesmo diretório (escritas paralelas não se atropelam)."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=ldir)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(st, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(ldir, "state.json"))
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def slug_ascii(s, n=40):
+    import re, unicodedata
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:n].strip("-")
+
+
+def slug_dir(branch):
+    """Pasta do worktree a partir da branch, como o mod `worktree` do app (barras viram hífens)."""
+    import re, unicodedata
+    return re.sub(r"[^\w.-]+", "-", unicodedata.normalize("NFC", branch)).strip("-")
+
+
+def worktrees_root():
+    d = os.environ.get("HH_WORKTREES_DIR")
+    if not d:
+        app = os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config/herdr-app")
+        try:
+            with open(os.path.join(app, "settings.json")) as f:
+                d = (json.load(f).get("worktrees") or {}).get("directory")
+        except (OSError, json.JSONDecodeError, AttributeError):
+            d = None
+    d = os.path.expanduser(d or "~/.herdr/worktrees")
+    if not os.path.isabs(d):
+        die(f"worktrees.directory precisa ser absoluto ou começar com ~/: {d}")
+    return d.rstrip("/")
+
+
+def ensure_exclude(common):
+    """.herdr/lanes/ no exclude local do repo (não versionado): as esteiras não aparecem no git status."""
+    p = os.path.join(common, "info", "exclude")
+    try:
+        with open(p) as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    if ".herdr/lanes/" in [l.strip() for l in text.splitlines()]:
+        return False
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a") as f:
+        f.write(("\n" if text and not text.endswith("\n") else "") + ".herdr/lanes/\n")
+    return True
+
+
+def app_do(cmd, obj):
+    return subprocess.run(["herdr-app", "do", cmd, json.dumps(obj)], capture_output=True, text=True)
+
+
+def app_spaces():
+    r = subprocess.run(["herdr-app", "ls"], capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout).get("spaces") or []
+    except (json.JSONDecodeError, AttributeError):
+        return []
+
+
+def spaces_in(folder):
+    """Spaces do app cuja pasta é `folder` (ou fica dentro dela)."""
+    rp = os.path.realpath(folder)
+    out = []
+    for sp in app_spaces():
+        f = sp.get("folder")
+        if f and (os.path.realpath(f) == rp or os.path.realpath(f).startswith(rp + os.sep)):
+            out.append(sp)
+    return out
+
+
+def live_terminals():
+    return {t["address"] for t in (hc_json(["ls", "--json"]) or {}).get("terminals", [])
+            if t.get("state") == "live"}
+
+
+def task_source(main, st=None):
+    """Conector de issues desta esteira: state.source, senão tasks.source do harness.json do Space
+    (<repo>/.herdr) ou do global. None/""/"none" = sem conector."""
+    src = (st or {}).get("source")
+    if not src:
+        for path in (os.path.join(main, ".herdr", "harness.json"), GLOBAL):
+            try:
+                with open(path) as f:
+                    t = (json.load(f) or {}).get("tasks") or {}
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(t, dict) and "source" in t:
+                src = t.get("source")
+                break
+    return None if not src or str(src).lower() == "none" else str(src)
+
+
+def lane_mission(lid, title, branch, base, ldir, source=None):
+    head = f"{lid} {title}" if title and title != lid else (title or lid)
+    if source:
+        issue = (f"Issue: leia {lid} uma vez pelo conector do Space ({source}) e grave "
+                 f"{os.path.join(ldir, 'issue.md')}; não escreva na ferramenta sem o usuário.\n")
+    else:
+        issue = "Sem issue externa: a tarefa vem do usuário (mensagem ao piloto/título).\n"
+    return (f"# {head}\n"
+            f"Pronto quando: mudança pronta para PR na branch {branch} (base {base}), testes passando, "
+            "revisor APROVADO. Sem push/PR.\n"
+            "Etapas: entender → plano → implementar → revisar → testar → pronto p/ PR. "
+            "Avance com `hh stage <etapa>`.\n"
+            f"Plano: em entender escreva {os.path.join(ldir, 'plano.md')} e rode `hh stage plano`; só siga "
+            f"para implementar depois da aprovação do usuário (botão Aprovar ou `hh lane approve {lid}`).\n"
+            + issue)
+
+
+def valid_branch(branch, cwd):
+    """Nome de branch literal: sem @{…} (o `--branch` do check-ref-format expandiria @{-1} para outra branch).
+    Só ASCII seguro, começando por letra/número: "+x" viraria force push no `git push origin <branch>` copiado."""
+    import re
+    if not branch or "@{" in branch or branch.startswith("-") or branch == "HEAD" or not slug_dir(branch):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch) or ":" in branch or ".." in branch:
+        return False
+    return git(["check-ref-format", "refs/heads/" + branch], cwd).returncode == 0
+
+
+def ref_sha(ref, cwd):
+    r = git(["rev-parse", "--verify", "--quiet", ref], cwd)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def fetch_branch(main, remote, branch):
+    """git fetch <remote> refs/heads/<branch> (só ela, sem tags), sem prompt de credencial, até 30 s.
+    Não toca em working tree nenhuma. Devolve None (ok) ou o erro."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    if ("GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env   # não anula o ssh/wrapper do usuário
+            and git(["config", "core.sshCommand"], main).returncode != 0):
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"   # ssh também não pede senha
+    import signal
+    try:   # grupo próprio: no timeout morre o git E os filhos dele (ssh, helper), sem órfão
+        p = subprocess.Popen(["git", "fetch", "--no-tags", "--end-of-options", remote, "refs/heads/" + branch],
+                             cwd=main, env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+    except OSError as e:
+        return str(e)
+    try:
+        out, errs = p.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.communicate()
+        return "timeout de 30 s"
+    r = subprocess.CompletedProcess(p.args, p.returncode, out, errs)
+    return None if r.returncode == 0 else first_line(r)
+
+
+def ff_local(main, b, up_sha, up):
+    """Avança a branch local `b` até `up_sha` só se for fast-forward e ela não estiver em checkout em nenhum
+    worktree (update-ref com CAS; working tree nenhuma é tocada). Devolve (local_ff, aviso ou None)."""
+    ref = "refs/heads/" + b
+    old = ref_sha(ref, main)
+    if old == up_sha:
+        return "em_dia", None
+    count = lambda rng: (git(["rev-list", "--count", rng], main).stdout.strip() or "?")
+    if git(["merge-base", "--is-ancestor", old, up_sha], main).returncode != 0:
+        mine, theirs = count(f"{up_sha}..{old}"), count(f"{old}..{up_sha}")
+        if theirs == "0":
+            return "a_frente", f"{b} tem {mine} commit(s) que não estão em {up} e não entram na esteira"
+        return "divergente", (f"{b} divergiu de {up} ({mine} só na local, {theirs} só no remoto); "
+                              "a local não foi mexida")
+    wt = branch_in_worktree(main, ref)
+    if wt:
+        return "em_checkout", (f"{b} está {count(f'{old}..{up_sha}')} commit(s) atrás de {up} e em checkout em "
+                               f"{wt}; não avancei a local (atualize lá com git pull --ff-only)")
+    r = git(["update-ref", "-m", f"hh lane new: fast-forward para {up}", ref, up_sha, old], main)
+    if r.returncode != 0:
+        return "falhou", f"não consegui avançar {b}: {first_line(r)}"
+    return "avancou", None
+
+
+def upstream_base(base, main):
+    """Base da esteira, sempre atualizada: branch local com upstream remoto → git fetch só dessa branch, a base
+    vira <remoto>/<branch> recém-buscado e a local avança se for fast-forward seguro (ff_local). --base
+    <remoto>/<x> explícito → fetch dela e fica como está. Fetch falhou → segue com o último <remoto>/<branch>
+    conhecido e avisa. Sem upstream remoto (ou sha, tag) → fica como veio, sem fetch.
+    Devolve (base, info) com base_fetched/base_fetched_at/base_fetch_error/local_ff/warning quando houver."""
+    info = {}
+    if not base:
+        return base, info
+    local = None
+    if git(["show-ref", "--verify", "--quiet", "refs/heads/" + base], main).returncode == 0:
+        local = base
+        remote = git(["config", "--get", f"branch.{base}.remote"], main).stdout.strip()
+        merge = git(["config", "--get", f"branch.{base}.merge"], main).stdout.strip()
+        if not remote or remote == "." or not merge.startswith("refs/heads/"):
+            return base, info   # sem upstream remoto: comportamento antigo
+        # URL, valor estranho ou nome com "-" na frente (viraria opção do rev-parse depois) em branch.<b>.remote
+        if remote.startswith("-") or remote not in git(["remote"], main).stdout.split():
+            info["warning"] = (f"o upstream de {base} aponta para {remote!r}, que não é um remoto utilizável "
+                               f"(fora de `git remote` ou começa com '-'): sem fetch, a base fica a local {base}.")
+            return base, info
+        rbranch = merge[len("refs/heads/"):]
+    elif git(["show-ref", "--verify", "--quiet", "refs/remotes/" + base], main).returncode == 0:
+        remote = max((r for r in git(["remote"], main).stdout.split() if base.startswith(r + "/")),
+                     key=len, default=None)
+        if not remote:
+            return base, info
+        rbranch = base[len(remote) + 1:]
+    else:
+        return base, info
+    err = fetch_branch(main, remote, rbranch)
+    info["base_fetched"] = err is None
+    if err is None:
+        info["base_fetched_at"] = now_iso()
+    else:
+        info["base_fetch_error"] = err
+    notes = [f"FETCH DE {remote}/{rbranch} FALHOU ({err}): a base pode estar velha"] if err else []
+    if local:
+        r = git(["rev-parse", "--symbolic-full-name", f"{local}@{{upstream}}"], main)   # refs/heads/X@{u} não resolve
+        full = r.stdout.strip() if r.returncode == 0 else ""
+        if not full.startswith("refs/remotes/") or not ref_sha(full + "^{commit}", main):
+            info.pop("base_fetched_at", None)   # base_fetched só vale quando a base final é a ref remota
+            info["base_fetched"] = False
+            info.setdefault("base_fetch_error", f"o fetch não deixou a ref remota de {remote}/{rbranch}")
+            info["warning"] = "; ".join(notes + [f"sem ref remota de {remote}/{rbranch}: a base fica a local {local}"]) + "."
+            return base, info
+        up = full[len("refs/remotes/"):]
+    else:
+        full, up = "refs/remotes/" + base, base
+    if err:
+        notes[0] += f"; usando o último {up} conhecido"
+    if local:
+        info["local_ff"], note = ff_local(main, local, ref_sha(full + "^{commit}", main), up)
+        if note:
+            notes.append(note)
+    if notes:
+        info["warning"] = "; ".join(notes) + "."
+    return up, info
+
+
+def cmd_lane_new(a):
+    import shutil
+    m = main_repo(os.path.abspath(os.path.expanduser(a.cwd or os.getcwd())))
+    if not m:
+        die("esta pasta não é um repositório git")
+    main, common = m
+    title = (a.title or "").strip()
+    lid = (a.id or "").strip()
+    if not lid and not title:
+        die("Dê um título ou um ID.")
+    if lid and not LANE_RE.match(lid):
+        die(f"ID inválido: {lid!r} (letras, números, . _ -; até 64)")
+    if not lid:
+        lid = slug_ascii(title)
+        if not lid:
+            die("o título não tem letras/números para virar o id da esteira; passe --id")
+    if a.branch:
+        branch = a.branch.strip()
+    elif a.id:
+        branch = lid.lower() + ("-" + slug_ascii(title) if slug_ascii(title) else "")
+    else:
+        branch = lid
+    if not valid_branch(branch, main):
+        die(f"Nome de branch inválido. {branch!r}: use letras, números e . _ / - "
+            "(começando por letra ou número, sem '..' nem ':').")
+    ref = "refs/heads/" + branch
+    base = a.base
+    if not base:
+        r = git(["symbolic-ref", "--short", "-q", "HEAD"], main)
+        base = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else git(["rev-parse", "HEAD"], main).stdout.strip()
+    if not base or not ref_sha(base + "^{commit}", main):
+        die(f"A base {base!r} não existe.")
+    if git(["show-ref", "--verify", "--quiet", ref], main).returncode == 0:
+        die(f"Já existe a branch {branch}.")
+    ldir = os.path.join(lanes_dir(main), lid)
+    if os.path.exists(os.path.join(ldir, "state.json")):
+        try:
+            closed = read_state(os.path.join(ldir, "state.json")).get("closed_at")
+        except (OSError, ValueError):
+            closed = None
+        die(f"Já existe uma esteira {lid} ({'encerrada' if closed else 'aberta'}).")
+    if os.path.exists(ldir):
+        die(f"a pasta da esteira já existe (sem state.json): {ldir}")
+    parts = main.rstrip("/").split("/")
+    repo = parts[-2] if parts[-1] == ".bare" and len(parts) > 1 else parts[-1]
+    wroot = worktrees_root()
+    wt = os.path.join(wroot, repo, slug_dir(branch))
+    if os.path.exists(wt):
+        die(f"a pasta do worktree já existe: {wt}")
+    if worktree_record(main, wt):   # registrada mesmo sumida (prunable): outra branch caiu na mesma pasta
+        die(f"a pasta {wt} já está registrada em `git worktree list` (outra branch cai na mesma pasta). "
+            "Use outro --branch. Nada foi feito.")
+
+    # depois das checagens baratas: fetch e fast-forward da local só quando a esteira vai mesmo nascer
+    base, binfo = upstream_base(base, main)
+    if binfo.get("warning"):
+        print("AVISO: " + binfo["warning"], file=sys.stderr)
+    base_sha = ref_sha(base + "^{commit}", main)
+    if not base_sha:
+        die(f"A base {base!r} não existe.")
+
+    done = []   # o que desfazer se algo falhar (ordem inversa)
+
+    def undo_and_die(msg):
+        for item in reversed(done):
+            kind, v = item[0], item[1]
+            if kind == "space":   # pelo id e também pela pasta (Space que veio sem id não fica órfão)
+                ids = ({v} if v else set()) | {sp["id"] for sp in spaces_in(item[2])}
+                for sid in ids:
+                    app_do("space.close", {"id": sid, "confirmed": True})
+            elif kind == "worktree":
+                if os.path.exists(v):
+                    git(["worktree", "remove", "--force", v], main)
+                # registro que sobrou só deste worktree (sem `prune`, que valeria para o repo todo):
+                # só ids que não existiam antes do `worktree add` (um registro velho na mesma pasta fica)
+                regs = os.path.join(common, "worktrees")
+                for wid in (os.listdir(regs) if os.path.isdir(regs) else []):
+                    if wid not in regs_before and worktree_id_points_to(common, wid, v):
+                        shutil.rmtree(os.path.join(regs, wid), ignore_errors=True)
+                # só a branch que nós criamos: ref completa + valor esperado (não segue @{…}, não pega outra)
+                if item[2]:
+                    git(["update-ref", "-d", ref, item[2]], main)
+            elif kind == "dir":
+                try:
+                    os.rmdir(v)   # só se ficou vazia
+                except OSError:
+                    pass
+            elif kind == "lane":
+                shutil.rmtree(v, ignore_errors=True)
+                for d in (lanes_dir(main), os.path.join(main, ".herdr")):
+                    try:
+                        os.rmdir(d)   # só se ficou vazia
+                    except OSError:
+                        break
+        die(msg + " Nada foi criado.")
+
+    ts = now_iso()
+    st = {"id": lid, "source": None, "url": None, "title": title or lid, "branch": branch, "base": base,
+          "base_sha": base_sha, **{k: binfo[k] for k in ("base_fetched", "base_fetched_at", "base_fetch_error")
+                                   if k in binfo},
+          "worktree": wt, "stage": "entender", "stages": [{"stage": "entender", "at": ts}],
+          "created": ts, "closed_at": None}
+    try:
+        os.makedirs(ldir)
+    except FileExistsError:
+        die(f"Já existe uma esteira {lid} (criada agora por outro comando).")
+    except OSError as e:
+        die(f"não consegui criar {ldir}: {e}")
+    done.append(("lane", ldir))
+    try:
+        save_state(ldir, st)
+        with open(os.path.join(ldir, "mission.md"), "w") as f:
+            f.write(lane_mission(lid, title, branch, base, ldir, task_source(main, st)))
+        ensure_exclude(common)
+    except OSError as e:
+        undo_and_die(f"não consegui gravar a esteira: {e}.")
+    missing, d = [], os.path.dirname(wt)   # pastas que nós criamos: o desfazer as remove (se vazias)
+    while d and not os.path.exists(d) and d != os.path.dirname(d):
+        missing.append(d)
+        d = os.path.dirname(d)
+    for d in reversed(missing):
+        try:
+            os.mkdir(d)
+        except OSError as e:
+            undo_and_die(f"não consegui criar {d}: {e}.")
+        done.append(("dir", d))
+    regs_dir = os.path.join(common, "worktrees")
+    try:
+        regs_before = set(os.listdir(regs_dir))
+    except OSError:
+        regs_before = set()
+    r = git(["worktree", "add", "-b", branch, wt, base_sha], main)
+    if r.returncode != 0:
+        # O git pode ter criado a branch antes de falhar. Ela não existia (checado acima); só sai se
+        # ainda aponta para a base que nós passamos (update-ref com valor esperado, ref completa).
+        done.append(("worktree", wt, base_sha if ref_sha(ref, main) == base_sha else None))
+        undo_and_die(f"git worktree add: {first_line(r)}.")
+    done.append(("worktree", wt, ref_sha(ref, main)))
+    wid = worktree_id_of(wt, common)
+    if wid:   # identidade do worktree para o close (sobrevive a HEAD destacado e branch renomeada)
+        st["worktree_id"] = wid
+        try:
+            save_state(ldir, st)
+        except OSError as e:
+            undo_and_die(f"não consegui gravar a esteira: {e}.")
+    obj = {"folder": wt}   # sem nome: o Space segue a pasta e aninha sob o repo
+    if a.no_focus:
+        obj["focus"] = False
+    r = app_do("space.new", obj)
+    space = None
+    try:
+        out = json.loads(r.stdout) if r.returncode == 0 else None
+        space = (out.get("space") or out.get("id")) if isinstance(out, dict) else None
+    except json.JSONDecodeError:
+        pass
+    done.append(("space", space, wt))   # antes de qualquer falha: o desfazer fecha também pela pasta
+    if r.returncode != 0:
+        undo_and_die(f"space.new: {first_line(r)}.")
+    found_by = "space.new" if space else None
+    if not space:
+        sps = spaces_in(wt)
+        space = sps[-1]["id"] if sps else None
+        found_by = "herdr-app ls" if space else None
+    if not space:
+        undo_and_die("o Space novo não apareceu em herdr-app ls.")
+    term = None
+    if not a.no_pilot:
+        rp, term = open_pilot(resolve(wt), f"piloto-{lid}", "", space, (lid, ldir, st), focus=not a.no_focus)
+        if rp.returncode != 0 or not term:
+            undo_and_die(f"piloto: {first_line(rp)}.")
+    if not a.no_focus:
+        app_do("space.select", {"id": space})
+    print(json.dumps({"id": lid, "branch": branch, "base": base, "worktree": wt, "space": space,
+                      "space_found_by": found_by, "terminal": term,
+                      "state": os.path.join(ldir, "state.json"),
+                      "base_sha": base_sha, "fetched": binfo.get("base_fetched"),
+                      "local_ff": binfo.get("local_ff"),
+                      **({"fetch_error": binfo["base_fetch_error"]} if "base_fetch_error" in binfo else {}),
+                      **({"warning": binfo["warning"]} if binfo.get("warning") else {})}, ensure_ascii=False))
+
+
+def worktree_id_of(wt, common):
+    """Id do worktree ligado (<git-common-dir>/worktrees/<id>) a partir da pasta dele; None se não for um."""
+    r = git(["rev-parse", "--absolute-git-dir"], wt)
+    gd = r.stdout.strip()
+    if r.returncode != 0 or not gd:
+        return None
+    parent = os.path.join(os.path.realpath(common), "worktrees")
+    return os.path.basename(gd) if os.path.dirname(os.path.realpath(gd)) == parent else None
+
+
+def worktree_id_points_to(common, wid, wt):
+    """<common>/worktrees/<wid>/gitdir aponta para <wt>/.git? (vale mesmo com a pasta do worktree sumida)"""
+    try:
+        with open(os.path.join(common, "worktrees", wid, "gitdir")) as f:
+            target = f.read().strip()
+    except OSError:
+        return False
+    return os.path.realpath(os.path.dirname(target)) == os.path.realpath(wt)
+
+
+def worktree_record(main, wt):
+    """Registro de `git worktree list --porcelain` para `wt`, só se for um worktree LIGADO (não o principal)."""
+    r = git(["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], main)
+    if r.returncode != 0:
+        die(f"git worktree list: {first_line(r)}. Nada foi feito.")
+    blocks = [b.split("\n") for b in r.stdout.strip().split("\n\n") if b.startswith("worktree ")]
+    for i, b in enumerate(blocks):
+        if os.path.realpath(b[0][9:]) == os.path.realpath(wt):
+            return b if i > 0 else "main"
+    return None
+
+
+def cmd_lane_close(a):
+    if a.purge:
+        return cmd_lane_purge(a)
+    if a.force_unpushed or a.dry_run:
+        die("--force-unpushed e --dry-run só valem com --purge")
+    lid, ldir, _ = lane_ctx(a.id, a.cwd, safe_cwd())
+    with lane_lock(ldir):
+        st = locked_state(ldir)
+        if st.get("closed_at"):
+            die(f"a esteira {lid} já foi encerrada em {st['closed_at']}")
+        out = close_locked(a, lid, ldir, st)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def dirty_refusal(dirty):
+    more = f" … e mais {len(dirty) - 5}" if len(dirty) > 5 else ""
+    return Refused(f"{len(dirty)} arquivo(s) não commitado(s) seriam apagados: {', '.join(dirty[:5])}{more}. "
+                   "Nada foi feito. Use --discard para apagar mesmo assim.", "dirty")
+
+
+def close_checks(a, lid, ldir, st, allow_dirty=False):
+    """Recusas do close, SEM efeito (só leitura): o worktree precisa ser um worktree ligado deste repo, da
+    esteira, não travado; sujo exige --discard (allow_dirty=True devolve a lista sem recusar).
+    Levanta Refused; devolve {main, wt, exists, rec, wid, dirty, ahead}."""
+    main, wt = lane_main(ldir), st.get("worktree") or ""
+    if not wt or not os.path.isabs(wt):
+        raise Refused(f"worktree inválido no state.json: {wt!r}. Nada foi feito.", "invalid_worktree")
+    exists = os.path.exists(wt)
+    dirty, ahead = [], None
+    rec = worktree_record(main, wt)
+    if rec == "main":
+        raise Refused(f"{wt} é o checkout principal do repo, não o worktree da esteira. Nada foi feito.",
+                      "worktree_main")
+    if exists and rec is None:
+        raise Refused(f"{wt} não é um worktree deste repo ({main}). Nada foi feito.", "not_worktree")
+    wid = st.get("worktree_id")
+    if rec and wid:   # identidade gravada na criação: vale por cima da branch (destacado/renomeada fecham)
+        if not worktree_id_points_to(main_repo(main)[1], wid, wt):
+            raise Refused(f"{wt} não é mais o worktree {wid} criado para a esteira {lid}. Nada foi feito.",
+                          "worktree_id")
+    elif rec:         # esteira antiga, sem worktree_id: confere pela branch
+        br = next((f[7:] for f in rec if f.startswith("branch ")), None)
+        if br != "refs/heads/" + (st.get("branch") or ""):
+            raise Refused(f"o worktree {wt} está em {br or 'HEAD destacado'}, não em refs/heads/{st.get('branch')}. "
+                          "Confira antes de encerrar. Nada foi feito.", "branch_mismatch")
+    if rec:           # qualquer worktree validado: travado (locked) não se mexe
+        lock = next((f for f in rec if f == "locked" or f.startswith("locked ")), None)
+        if lock:
+            raise Refused("O worktree está travado (locked)" + (f": {lock[7:]}" if lock != "locked" else "")
+                          + ". Nada foi feito.", "worktree_locked")
+    if rec and exists:
+        r = git(["--no-optional-locks", "status", "--porcelain"], wt)
+        if r.returncode != 0:
+            raise Refused(f"git status: {first_line(r)}. Nada foi apagado.", "git_status")
+        dirty = [l[3:] for l in r.stdout.splitlines() if l.strip()]
+        if dirty and not a.discard and not allow_dirty:
+            raise dirty_refusal(dirty)
+        r = git(["rev-list", "--count", f"{st.get('base')}..HEAD"], wt)
+        ahead = int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else None
+    return {"main": main, "wt": wt, "exists": exists, "rec": rec, "wid": wid, "dirty": dirty, "ahead": ahead}
+
+
+def close_locked(a, lid, ldir, st):
+    """Corpo do close: roda DENTRO do lane_lock, com closed_at vazio (aberta ou close parcial). As recusas de
+    close_checks vêm antes de qualquer efeito; depois de gravar "encerrada" e fechar o Space ainda pode dar
+    die (terminais que não param, worktree remove): rodar de novo termina. Devolve o JSON de saída."""
+    import time
+    try:
+        c = close_checks(a, lid, ldir, st)
+    except Refused as e:
+        die(str(e), e.code)
+    main, wt, exists, rec, wid, dirty, ahead = (c["main"], c["wt"], c["exists"], c["rec"], c["wid"],
+                                                c["dirty"], c["ahead"])
+    if st.get("stage") != "encerrada":
+        st.setdefault("stages", []).append({"stage": "encerrada", "at": now_iso()})
+        st["stage"] = "encerrada"
+        save_state(ldir, st)
+    closed, terms = [], set()
+    for sp in spaces_in(wt):
+        for tab in sp.get("tabs") or []:
+            terms |= {t["terminal"] for t in tab.get("terminals") or [] if t.get("terminal")}
+        if app_do("space.close", {"id": sp["id"], "confirmed": True}).returncode == 0:
+            closed.append(sp["id"])
+    if PURGE is not None:
+        PURGE["spaces_closed"] = closed
+    deadline = time.time() + 10
+    while terms and terms & live_terminals():
+        if time.time() >= deadline:
+            die("Os terminais do Space ainda não pararam. Rode o mesmo comando de novo.", "space_terminals")
+        time.sleep(0.2)
+    warning, reg_removed = None, False
+    if rec and exists:
+        r = git(["worktree", "remove"] + (["--force"] if a.discard else []) + [wt], main)
+        if r.returncode != 0:
+            die(f"git worktree remove: {first_line(r)}", "worktree_remove")
+        if PURGE is not None:
+            PURGE["worktree_removed"] = True
+    elif rec and wid:   # registrado, pasta sumida, id validado acima: apaga só o registro DESTE worktree
+        import shutil
+        base = os.path.realpath(os.path.join(main_repo(main)[1], "worktrees"))
+        reg = os.path.realpath(os.path.join(base, wid))
+        if os.path.dirname(reg) != base or os.path.basename(reg) != wid:
+            die(f"registro do worktree fora de {base}: {reg}. Nada foi apagado.")
+        shutil.rmtree(reg)
+        reg_removed = True
+    elif rec:           # esteira antiga sem worktree_id: sem prune (valeria para o repo todo)
+        warning = ("a pasta do worktree sumiu e o registro dele ficou no git "
+                   "(sem worktree_id para apagar só ele; `git worktree prune` limpa o repo todo)")
+    else:               # nem pasta nem registro: só encerra
+        warning = "worktree já não existia"
+    st["closed_at"] = now_iso()
+    save_state(ldir, st)
+    return {"ok": True, "id": lid, "closed_at": st["closed_at"], "branch": st.get("branch"),
+            "branch_kept": True, "worktree_removed": bool(rec and exists), "spaces_closed": closed,
+            "registry_removed": reg_removed,
+            "discarded": len(dirty) if a.discard else 0, "commits_ahead": ahead,
+            **({"warning": warning} if warning else {})}
+
+
+def unpushed_commits(main, sha, base):
+    """Commits de `sha` fora da base e de todo remoto (perdidos se a branch sair); None se o git falhar.
+    Base que não existe mais não entra no --not (conta mais, nunca menos)."""
+    nots = ([base] if base and ref_sha(base + "^{commit}", main) else []) + ["--remotes"]
+    r = git(["rev-list", sha, "--not"] + nots, main)
+    return r.stdout.split() if r.returncode == 0 else None
+
+
+def branch_in_worktree(main, ref):
+    """Pasta do worktree (principal incluído) que tem `ref` em checkout; None se nenhum."""
+    r = git(["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], main)
+    if r.returncode != 0:
+        die(f"git worktree list: {first_line(r)}")
+    for b in r.stdout.strip().split("\n\n"):
+        f = b.split("\n")
+        if f[0].startswith("worktree ") and "branch " + ref in f:
+            return f[0][9:]
+    return None
+
+
+def hc_strict(args, what):
+    """hc ... --json que PRECISA responder: falha (rc≠0 ou JSON inválido) vira Refused (purge falha fechado)."""
+    try:
+        r = subprocess.run(["hc"] + args, capture_output=True, text=True, timeout=20)
+        out = json.loads(r.stdout) if r.returncode == 0 else None
+        why = first_line(r)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        out, why = None, str(e)
+    if not isinstance(out, dict):
+        raise Refused(f"não consegui {what} (hc {args[0]}: {why}). Nada foi apagado.", "hc")
+    return out
+
+
+def live_strict():
+    return {t["address"] for t in hc_strict(["ls", "--json"], "listar os terminais").get("terminals") or []
+            if t.get("state") == "live"}
+
+
+def lane_terminals(lid, main, wt):
+    """Terminais vivos com label harness.lane=<lid> deste repo (visíveis ou não): harness.root (ou cwd) = o
+    repo principal, o worktree da esteira ou uma pasta dentro dele. Falha do hc → Refused (nunca [] calado)."""
+    m = os.path.realpath(main)
+    w = os.path.realpath(wt) if wt else None
+    out = []
+    for t in hc_strict(["ls", "--json"], "listar os terminais").get("terminals") or []:
+        if t.get("state") != "live":
+            continue
+        try:
+            lb = hc_strict(["get", t["address"], "--json"], f"ler os labels do terminal {t['address']}").get("labels") or {}
+        except Refused:   # saiu do ls entre as duas chamadas: ignora; ainda vivo e ilegível: aborta
+            if t["address"] in live_strict():
+                raise
+            continue
+        if lb.get("harness.lane") != lid:
+            continue
+        where = os.path.realpath(lb.get("harness.root") or t.get("cwd") or "/")
+        if where == m or (w and (where == w or where.startswith(w + os.sep))):
+            out.append({"address": t["address"], "role": lb.get("harness.role") or "",
+                        "name": t.get("name") or "", "status": t.get("status"),
+                        "working": t.get("status") == "working"})
+    return out
+
+
+def trash_dest(trash, lid):
+    """~/.Trash/<id>-AAAAmmdd-HHMMSS[-N] que ainda não existe."""
+    import time
+    stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
+    dst = os.path.join(trash, f"{lid}-{stamp}")
+    while os.path.lexists(dst):
+        n += 1
+        dst = os.path.join(trash, f"{lid}-{stamp}-{n}")
+    return dst
+
+
+def unpushed_refusal(lost, branch, base):
+    """Contrato: contagem que falhou (None) bloqueia SEMPRE, nem --force-unpushed libera (falha fechada)."""
+    if lost is None:
+        return Refused(f"git rev-list: não consegui contar os commits não enviados de {branch}. Nada foi feito "
+                       "(--force-unpushed não libera: sem a contagem não sei o que se perde).", "unpushed_unknown")
+    more = " …" if len(lost) > 5 else ""
+    return Refused(f"{len(lost)} commit(s) de {branch} não estão em {base} nem em nenhum remoto e seriam "
+                   f"perdidos: {', '.join(c[:8] for c in lost[:5])}{more}. Nada foi feito. "
+                   "Use --force-unpushed para excluir mesmo assim.", "unpushed")
+
+
+def purge_preview(a, lid, ldir, main, trash):
+    """--purge --dry-run (e `hh lane preview`): o mesmo JSON do purge, sem agir (nem lock), com as contagens
+    da UI. `blocked_by` = as recusas que o purge real daria com as flags dadas ([{code, error}])."""
+    st = read_state(os.path.join(ldir, "state.json"))
+    branch, wt = st.get("branch") or "", st.get("worktree") or ""
+    ref = "refs/heads/" + branch
+    sha = ref_sha(ref, main) if branch else None
+    lost = unpushed_commits(main, sha, st.get("base")) if sha else []
+    blocked = []
+
+    def block(e):
+        blocked.append({"code": e.code, "error": str(e)})
+
+    if lost is None or (lost and not a.force_unpushed):
+        block(unpushed_refusal(lost, branch, st.get("base")))
+    dirty = None
+    if not st.get("closed_at"):   # aberta ou close parcial: o real roda as mesmas checagens do close
+        try:
+            dirty = close_checks(a, lid, ldir, st, allow_dirty=True)["dirty"]
+            if dirty and not a.discard:
+                block(dirty_refusal(dirty))
+        except Refused as e:
+            block(e)
+    try:
+        terms = lane_terminals(lid, main, wt)
+    except Refused as e:
+        terms = None
+        block(e)
+    used = branch_in_worktree(main, ref) if sha else None
+    if used and wt and os.path.realpath(used) == os.path.realpath(wt) and not st.get("closed_at"):
+        used = None   # o worktree da própria esteira sai no close
+    spaces = [{"id": sp.get("id"), "name": sp.get("name") or ""} for sp in spaces_in(wt)] if wt else []
+    runs = os.path.join(ldir, "runs")
+    entregas = len([f for f in (os.listdir(runs) if os.path.isdir(runs) else [])
+                    if f.endswith(".md") and os.path.isfile(os.path.join(runs, f))])
+    wt_ok = bool(wt) and os.path.isabs(wt) and os.path.isdir(wt)
+    return {"ok": True, "dry_run": True, "purged": False, "id": lid, "branch": branch,
+            "branch_exists": bool(sha), "branch_deleted": bool(sha) and not used,
+            "branch_in_use": used, "lane_dir_trashed": True, "trash_path": trash_dest(trash, lid),
+            "killed": [t["address"] for t in terms] if terms is not None else None, "terminals": terms,
+            "working": sum(1 for t in terms if t["working"]) if terms is not None else None,
+            "commits_lost": len(lost) if lost is not None else None,
+            "commits": [c[:8] for c in (lost or [])[:20]],
+            "base": st.get("base"), "has_remote": bool(git(["remote"], main).stdout.strip()),
+            "worktree": wt, "worktree_exists": wt_ok,
+            "dirty": len(dirty) if dirty is not None else None, "dirty_files": (dirty or [])[:5],
+            "spaces": spaces, "lane_dir": ldir, "plan": os.path.isfile(os.path.join(ldir, "plano.md")),
+            "mission": os.path.isfile(os.path.join(ldir, "mission.md")), "runs": entregas,
+            "stage": st.get("stage"), "closed_at": st.get("closed_at"), "blocked_by": blocked}
+
+
+def lane_dir_ok(ldir, main, lid):
+    """lanes/<id>/ é uma pasta real (não link) direto sob <main>/.herdr/lanes/, com o nome do id."""
+    base = os.path.realpath(lanes_dir(main))
+    rp = os.path.realpath(ldir)
+    return bool(LANE_RE.match(lid) and not os.path.islink(ldir) and os.path.isdir(rp)
+                and os.path.dirname(rp) == base and os.path.basename(rp) == lid)
+
+
+def cmd_lane_preview(a):
+    a.purge, a.dry_run = True, True
+    return cmd_lane_purge(a)
+
+
+def cmd_lane_purge(a):
+    """close --purge: exclui a esteira. Ordem: recusas sem efeito (commits não enviados, checagens do close)
+    → mata os terminais harness.lane=<id> (visíveis ou não) e espera → recheca (nada novo no worktree, branch
+    no mesmo commit) → close (Space + worktree) → branch local (CAS) → lanes/<id>/ para a ~/.Trash.
+    Remoto, PR e issue nunca são tocados; crew.jsonl, exclude, pastas-mãe e as sessões do Claude ficam.
+    Erros: JSON {ok:false, error, code, done} no stdout + {"error"} no stderr, exit 1."""
+    global PURGE
+    import shutil, time
+    PURGE = {"killed": [], "spaces_closed": [], "worktree_removed": False, "closed": False,
+             "branch_deleted": False, "lane_dir_trashed": False}
+    if not a.dry_run:   # --dry-run só lê: liberado também em terminal de agente (hh lane preview)
+        role = agent_terminal()
+        if role:
+            die(f"só o usuário exclui uma esteira (modal Encerrar esteira ou terminal comum); "
+                f"este terminal é um agente do harness ({role})", "agent")
+    # --cwd dado: só o repo dele (nunca cair no repo da pasta atual numa ação destrutiva)
+    lid, ldir, _ = lane_ctx(a.id, a.cwd) if a.cwd else lane_ctx(a.id, safe_cwd())
+    main = lane_main(ldir)
+    if not lane_dir_ok(ldir, main, lid):
+        die(f"pasta da esteira fora de {lanes_dir(main)} (ou é um link): {ldir}. Nada foi feito.", "lane_dir")
+    trash = os.path.join(HOME, ".Trash")
+    if not os.path.isdir(trash):
+        die(f"não achei a Lixeira ({trash}). Nada foi feito.", "no_trash")
+    if a.dry_run:
+        try:
+            out = purge_preview(a, lid, ldir, main, trash)
+        except (OSError, ValueError) as e:
+            die(str(e))
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    with lane_lock(ldir):
+        st = locked_state(ldir)
+        branch, wt = st.get("branch") or "", st.get("worktree")
+        ref = "refs/heads/" + branch
+        sha = ref_sha(ref, main) if branch else None
+        lost = unpushed_commits(main, sha, st.get("base")) if sha else []
+        is_open = not st.get("closed_at")
+        try:
+            if lost is None or (lost and not a.force_unpushed):
+                raise unpushed_refusal(lost, branch, st.get("base"))
+            first = close_checks(a, lid, ldir, st) if is_open else None
+            addrs = [t["address"] for t in lane_terminals(lid, main, wt)]
+        except Refused as e:
+            die(str(e), e.code)
+        # 1º os terminais da esteira (piloto e workers, visíveis ou não): ninguém escreve no worktree,
+        # commita ou recria pastas depois das checagens
+        for t in addrs:
+            if subprocess.run(["hc", "kill", t], capture_output=True).returncode == 0:
+                PURGE["killed"].append(t)
+        deadline = time.time() + 10
+        while addrs:
+            try:
+                alive = set(addrs) & live_strict()
+            except Refused as e:
+                die(str(e), e.code)
+            if not alive:
+                break
+            if time.time() >= deadline:
+                die(f"terminais da esteira ainda vivos: {', '.join(sorted(alive))}. Nada foi apagado "
+                    "(só os terminais parados). Rode o mesmo comando de novo.", "terminals_alive")
+            time.sleep(0.2)
+        if ref_sha(ref, main) != sha:
+            die(f"a branch {branch} mudou enquanto os terminais paravam. Nada foi apagado; rode de novo para "
+                "recontar os commits.", "branch_moved")
+        close = None
+        if is_open:
+            try:
+                again = close_checks(a, lid, ldir, st, allow_dirty=True)   # sujo novo: decide o dirty_changed
+            except Refused as e:
+                die(str(e), e.code)
+            new = sorted(set(again["dirty"]) - set(first["dirty"]))
+            if new:
+                die(f"{len(new)} arquivo(s) novo(s) no worktree enquanto os terminais paravam: {', '.join(new[:5])}. "
+                    "Nada foi apagado; confira e rode de novo.", "dirty_changed")
+            close = close_locked(a, lid, ldir, st)   # aberta ou close parcial
+            PURGE["closed"] = True
+        warnings, deleted = [], False
+        if sha:
+            cur, used = ref_sha(ref, main), branch_in_worktree(main, ref)
+            if cur != sha:
+                warnings.append(f"a branch {branch} mudou durante a exclusão ({sha[:8]} → "
+                                f"{cur[:8] if cur else 'apagada'}); não foi apagada")
+            elif used:
+                warnings.append(f"a branch {branch} está em checkout em {used}; não foi apagada")
+            else:   # ref completa + valor esperado: só apaga se ainda é o commit contado acima
+                r = git(["update-ref", "-d", ref, sha], main)
+                if r.returncode == 0:
+                    deleted = True
+                else:
+                    warnings.append(f"git update-ref -d: {first_line(r)}; a branch ficou")
+        elif branch:
+            warnings.append(f"a branch {branch} já não existia")
+        PURGE["branch_deleted"] = deleted
+        if not lane_dir_ok(ldir, main, lid):
+            die(f"pasta da esteira fora de {lanes_dir(main)} (ou é um link): {ldir}. Não movi para a Lixeira.",
+                "lane_dir")
+        dst = trash_dest(trash, lid)
+        try:
+            shutil.move(ldir, dst)
+        except OSError as e:
+            die(f"não consegui mover {ldir} para a Lixeira: {e}. A esteira está encerrada"
+                + (" e a branch foi apagada" if deleted else "") + "; rode o mesmo comando de novo.", "trash_move")
+    print(json.dumps({"ok": True, "purged": True, "id": lid, "branch": branch, "branch_deleted": deleted,
+                      "lane_dir_trashed": True, "trash_path": dst, "killed": PURGE["killed"],
+                      "commits_lost": len(lost) if deleted else 0,
+                      **({"close": close} if close else {"already_closed_at": st.get("closed_at")}),
+                      **({"warnings": warnings} if warnings else {})}, ensure_ascii=False))
+
+
+def lane_arg(a):
+    env = os.environ.get("HH_LANE")
+    if a.lane and env and a.lane != env and os.environ.get("HH_ROLE") == "pilot":
+        die(f"você pilota a esteira {env}: não mexa na {a.lane}")
+    lid = a.lane or env
+    if not lid:
+        die("qual esteira? use --lane <id> ou rode dentro dela (HH_LANE)")
+    return lane_ctx(lid, a.cwd, safe_cwd(), os.environ.get("HH_ROOT"))
+
+
+def cmd_lane_set(a):
+    lid, ldir, _ = lane_arg(a)
+    changed = {}
+    if a.title is not None:
+        changed["title"] = a.title.strip() or lid
+    if a.url is not None:
+        changed["url"] = a.url.strip() or None
+    if a.source is not None:
+        if a.source not in ("linear", "jira", "none", ""):
+            die("source deve ser linear, jira ou none")
+        changed["source"] = None if a.source in ("none", "") else a.source
+    if not changed:
+        die("nada a mudar: passe --title, --url ou --source")
+    with lane_lock(ldir):
+        st = locked_state(ldir)
+        if st.get("closed_at") or st.get("stage") == "encerrada":
+            die(f"a esteira {lid} está encerrada")
+        st.update(changed)
+        save_state(ldir, st)
+    print(json.dumps({"ok": True, "id": lid, "changed": changed}, ensure_ascii=False))
+
+
+def pilots_of(root, lid=None):
+    """{endereço: registro} dos terminais vivos que são o piloto de `root` (lid=None: o piloto da missão
+    do Space; com lid: o da esteira, root = worktree dela). Registro mais recente do endereço no ledger,
+    com a raiz/esteira certas e sessão que confere com a status line (se houver). Status line com outra
+    sessão (o piloto rodou /clear) ainda vale se o terminal é o mesmo que o hh abriu: labels
+    harness.role=pilot e harness.session = a do registro."""
+    rp = os.path.realpath(root or "/nonexistent")
+    last = {}
+    for r in ledger():
+        if r.get("address"):
+            last[r["address"]] = r
+    out = {}
+    for addr, r in last.items():
+        if (r.get("lane") or None) != lid or r.get("role") != "pilot" or os.path.realpath(r.get("root") or "") != rp:
+            continue
+        sl = statusline_sid(addr)
+        if sl and r.get("session") and sl != r["session"]:
+            lb = (hc_json(["get", addr, "--json"]) or {}).get("labels") or {}
+            if lb.get("harness.role") != "pilot" or lb.get("harness.session") != r["session"]:
+                continue   # o endereço hoje roda outro programa/sessão
+        out[addr] = r
+    me = os.environ.get("HC_TERMINAL_ID")
+    if (me and os.environ.get("HH_ROLE") == "pilot" and (os.environ.get("HH_LANE") or None) == lid
+            and os.path.realpath(os.environ.get("HH_ROOT") or "") == rp):
+        out.setdefault(me, {"address": me, "name": os.environ.get("HH_NAME"), "role": "pilot", "root": root})
+    if not out:
+        return {}
+    live = live_terminals()
+    return {k: v for k, v in out.items() if k in live}
+
+
+def statusline_sid(addr):
+    """Sessão que a status line do Claude vê AGORA no terminal (muda com /clear); None se não há."""
+    try:
+        with open(os.path.join(SESSIONS, addr + ".json")) as f:
+            return json.load(f).get("session_id")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+
+
+def lane_pilots(lid, st):
+    """Terminais vivos que são o piloto DESTA esteira (worktree dela)."""
+    return set(pilots_of(st.get("worktree") or "/nonexistent", lid))
+
+
+def plan_file(ldir):
+    return os.path.join(ldir, "plano.md")
+
+
+def file_sha(path):
+    """sha256 do arquivo; None se não existe ou só tem espaços."""
+    import hashlib
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest() if data.strip() else None
+
+
+def plan_legacy(st):
+    """Esteira de antes do portão (sem `plan`) já além de plano: não trava."""
+    return "plan" not in st and st.get("stage") in GATED
+
+
+def plan_block(ldir, st):
+    """None se o plano.md está aprovado e intacto (ou a esteira é legado); senão o motivo."""
+    if plan_legacy(st):
+        return None
+    plan = st.get("plan") if isinstance(st.get("plan"), dict) else {}
+    pf = plan_file(ldir)
+    if not plan.get("approved_at"):
+        return (f"plano não aprovado pelo usuário ({pf}); ele aprova pelo botão Aprovar na tripulação "
+                f"ou com `hh lane approve {st.get('id') or ''}`".rstrip())
+    cur = file_sha(pf)
+    if cur is None:
+        return f"o plano aprovado sumiu ou está vazio ({pf}); reescreva, `hh stage plano` e peça nova aprovação"
+    if plan.get("approved_sha") != cur:
+        return f"o plano.md mudou depois da aprovação ({pf}); peça nova aprovação ao usuário"
+    return None
+
+
+def plan_status(ldir, st):
+    """Uma linha para o renew."""
+    plan = st.get("plan") if isinstance(st.get("plan"), dict) else None
+    pf = plan_file(ldir)
+    if plan is None:
+        return "legado (esteira anterior ao portão)" if plan_legacy(st) else f"ainda não registrado ({pf})"
+    if not plan.get("approved_at"):
+        return f"aguardando aprovação do usuário ({pf})"
+    if plan.get("approved_sha") != file_sha(pf):
+        return f"mudou depois da aprovação: aguardando nova aprovação ({pf})"
+    return f"aprovado em {plan['approved_at']} ({pf})"
+
+
+def agent_terminal():
+    """Papel do harness deste terminal (env ou label do hc); None num terminal comum ou no app.
+    Fecha na dúvida: terminal do hc que não dá para consultar é recusado."""
+    if os.environ.get("HH_ROLE"):
+        return os.environ["HH_ROLE"]
+    me = os.environ.get("HC_TERMINAL_ID")
+    if not me:
+        return None
+    try:
+        r = subprocess.run(["hc", "get", me, "--json"], capture_output=True, text=True, timeout=10)
+        info = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        info = None
+    if not isinstance(info, dict):
+        die(f"não consegui verificar este terminal ({me}); aprove pelo botão Aprovar na tripulação "
+            "ou por um terminal comum")
+    return (info.get("labels") or {}).get("harness.role")
+
+
+def sync_plan_sha(ldir, st):
+    """plan.sha256 = sha do plano.md agora (a UI compara com approved_sha). True se mudou."""
+    plan = st.get("plan")
+    cur = file_sha(plan_file(ldir))
+    if isinstance(plan, dict) and cur and plan.get("sha256") != cur:
+        plan.update(sha256=cur, at=now_iso())
+        return True
+    return False
+
+
+def approved_rec(st, sha):
+    """Último registro plan_approved deste sha em stages[] (guarda a quem o aviso chegou)."""
+    return next((r for r in reversed(st.get("stages") or [])
+                 if isinstance(r, dict) and r.get("event") == "plan_approved" and r.get("sha256") == sha), None)
+
+
+def cmd_lane_approve(a):
+    role = agent_terminal()
+    if role:
+        die(f"só o usuário aprova o plano (botão Aprovar na tripulação ou terminal comum); "
+            f"este terminal é um agente do harness ({role})")
+    lid, ldir, _ = lane_arg(a)
+    pf = plan_file(ldir)
+    with lane_lock(ldir):
+        st = locked_state(ldir)
+        if st.get("closed_at") or st.get("stage") == "encerrada":
+            die(f"a esteira {lid} está encerrada")
+        if st.get("stage") == "entender":
+            die(f"a esteira {lid} ainda está em entender: o piloto não registrou o plano (`hh stage plano`)")
+        sha = file_sha(pf)
+        if not sha:
+            die(f"sem plano para aprovar: {pf} não existe ou está vazio")
+        plan = dict(st.get("plan")) if isinstance(st.get("plan"), dict) else {}
+        if a.sha and a.sha.strip().lower() != sha:
+            die(f"o plano.md mudou desde que você o viu (esperado {a.sha.strip()[:12]}…, arquivo {sha[:12]}…); "
+                "releia e aprove de novo")
+        if not a.sha and plan.get("sha256") and plan["sha256"] != sha:
+            die(f"o plano.md mudou depois do `hh stage plano` (registrado {plan['sha256'][:12]}…, arquivo "
+                f"{sha[:12]}…); releia e aprove com --sha {sha}, ou peça ao piloto `hh stage plano` de novo")
+        already = bool(plan.get("approved_at") and plan.get("approved_sha") == sha == plan.get("sha256"))
+        if already:
+            rec = approved_rec(st, sha)
+            resend = not (rec and rec.get("notified"))   # aviso anterior não chegou a ninguém
+        else:
+            resend = True
+            ts = now_iso()
+            if plan.get("sha256") != sha or not plan.get("at"):
+                plan["at"] = ts
+            plan.update(path=pf, sha256=sha, approved_at=ts, approved_sha=sha)
+            st["plan"] = plan
+            rec = {"stage": st.get("stage"), "at": ts, "event": "plan_approved", "sha256": sha}
+            if a.note:
+                rec["note"] = a.note
+            st.setdefault("stages", []).append(rec)
+            save_state(ldir, st)
+    notified, failed = [], []
+    if resend:
+        nxt = ("siga para implementar (`hh stage implementar`)." if st.get("stage") == "plano"
+               else f"siga na etapa {st.get('stage')}.")
+        msg = (f"[PLANO APROVADO] esteira {lid}: o usuário aprovou {pf}"
+               + (f" — nota: {one_line(a.note)}" if a.note else "") + f". Pode {nxt}")
+        for t in sorted(lane_pilots(lid, st)):
+            try:
+                ok = subprocess.run(["hc", "send", t, msg], capture_output=True, timeout=20).returncode == 0
+            except subprocess.TimeoutExpired:
+                ok = False
+            (notified if ok else failed).append(t)
+        if notified:   # registra a entrega: um approve repetido só reenvia se ninguém recebeu
+            with lane_lock(ldir):
+                st2 = locked_state(ldir)
+                r2 = approved_rec(st2, sha)
+                if r2 is not None:
+                    r2["notified"] = notified
+                    save_state(ldir, st2)
+    out = {"ok": True, "id": lid, "stage": st.get("stage"), "plan": st.get("plan"), "already": already,
+           "notified": notified}
+    if failed:
+        out["not_notified"] = failed
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_stage(a):
+    lid, ldir, _ = lane_arg(a)
+    if a.stage == "encerrada":
+        die("a etapa encerrada só vem do `hh lane close` (do usuário)")
+    if a.stage not in STAGES:
+        die(f"etapa desconhecida: {a.stage}. Etapas: {', '.join(STAGES)}")
+    with lane_lock(ldir):
+        st = locked_state(ldir)
+        if st.get("closed_at") or st.get("stage") == "encerrada":
+            die(f"a esteira {lid} está encerrada")
+        prev = st.get("stage")
+        pf = plan_file(ldir)
+        plan = st.get("plan") if isinstance(st.get("plan"), dict) else None
+        if a.stage == "plano":
+            sha = file_sha(pf)
+            if not sha:
+                die(f"escreva o plano em {pf} (não vazio) antes de `hh stage plano`")
+            plan = dict(plan or {})   # aprovação anterior só segue valendo se o sha não mudou
+            plan.update(path=pf, sha256=sha, at=now_iso())
+            st["plan"] = plan
+        elif a.stage in GATED:
+            why = plan_block(ldir, st)
+            synced = sync_plan_sha(ldir, st)   # recusa: a UI passa a mostrar "reaprovar"; ok: volta a igualar
+            if why:
+                if synced:
+                    save_state(ldir, st)
+                die(f"esteira {lid}: {why}")
+        elif a.stage == "entender" and plan is not None:
+            for k in ("approved_at", "approved_sha"):   # voltar a entender: o plano será refeito
+                plan.pop(k, None)
+        rec = {"stage": a.stage, "at": now_iso()}
+        if a.note:
+            rec["note"] = a.note
+        st.setdefault("stages", []).append(rec)
+        st["stage"] = a.stage
+        save_state(ldir, st)
+    labeled = []   # espelho em label só nos pilotos desta esteira (deste repo/worktree)
+    for t in sorted(lane_pilots(lid, st)):
+        if subprocess.run(["hc", "label", t, f"harness.stage={a.stage}"], capture_output=True).returncode == 0:
+            labeled.append(t)
+    print(json.dumps({"ok": True, "id": lid, "stage": a.stage, "from": prev, "labeled": labeled}, ensure_ascii=False))
+
+
+def lanes_of(main):
+    """Esteiras do repo principal `main` (abertas primeiro, mais novas antes)."""
+    d = lanes_dir(main)
+    out = []
+    for e in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        p = os.path.join(d, e, "state.json")
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p) as f:
+                st = json.load(f)
+        except (OSError, json.JSONDecodeError) as err:
+            st = {"id": e, "error": f"estado ilegível: {err}"}
+        st["dir"] = os.path.join(d, e)
+        out.append(st)
+    out.sort(key=lambda s: s.get("created") or "", reverse=True)
+    out.sort(key=lambda s: bool(s.get("closed_at")))   # abertas primeiro (sort estável)
+    return out
+
+
+def cmd_lanes(a):
+    m = main_repo(os.path.abspath(os.path.expanduser(a.cwd or os.getcwd())))
+    if not m:
+        die("esta pasta não é um repositório git")
+    d = lanes_dir(m[0])
+    out = lanes_of(m[0])
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    if not out:
+        print(f"nenhuma esteira em {d}")
+    for s in out:
+        print(f"{s.get('id')}\t{s.get('stage') or '?'}\t{s.get('branch') or ''}\t{s.get('title') or ''}"
+              + ("\t(encerrada)" if s.get("closed_at") else "") + (f"\t{s['error']}" if s.get("error") else ""))
+
+
+def target_file(a):
+    return GLOBAL if a.scope == "global" else space_file(herdr_root(a.cwd))
+
+
+def parse_value(field, value):
+    if field == "readonly":
+        return value.lower() in ("1", "true", "yes", "sim")
+    if field == "skills":
+        return [s.strip() for s in value.split(",") if s.strip()]
+    if field == "effort" and value not in EFFORTS:
+        die(f"effort deve ser um de {EFFORTS}")
+    if field == "permission" and value not in PERMS:
+        die(f"permission deve ser um de {PERMS}")
+    return value
+
+
+def cmd_set(a):
+    if a.field not in FIELDS:
+        die(f"campo deve ser um de {sorted(FIELDS)}")
+    path = target_file(a)
+    data = load(path)
+    data.setdefault("roles", {}).setdefault(a.role, {})
+    if data["roles"][a.role] is None:
+        data["roles"][a.role] = {}
+    data["roles"][a.role][a.field] = parse_value(a.field, a.value)
+    save(path, data)
+    print(json.dumps({"ok": True, "file": path}))
+
+
+def cmd_reset(a):
+    path = space_file(herdr_root(a.cwd))
+    data = load(path)
+    roles = data.get("roles") or {}
+    if a.field:
+        (roles.get(a.role) or {}).pop(a.field, None)
+        if roles.get(a.role) == {}:
+            roles.pop(a.role)
+    else:
+        roles.pop(a.role, None)
+    data["roles"] = roles
+    save(path, data)
+    print(json.dumps({"ok": True, "file": path}))
+
+
+def cmd_visible(a):
+    path = target_file(a)
+    data = load(path)
+    data["visible"] = a.value.lower() in ("1", "true", "yes", "sim")
+    save(path, data)
+    print(json.dumps({"ok": True, "file": path, "visible": data["visible"]}))
+
+
+NAME_RE = __import__("re").compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def cmd_add(a):
+    if not NAME_RE.match(a.role):
+        die("nome do papel: 1–32 caracteres, a-z 0-9 - _ (começa com letra/número)")
+    if a.role == "pilot":
+        die("o piloto já existe e é único")
+    conf = resolve(a.cwd)
+    if a.role in conf["roles"]:
+        die(f"o papel '{a.role}' já existe neste Space")
+    if a.base not in conf["roles"]:
+        die(f"papel base desconhecido: {a.base}")
+    base = {k: v for k, v in conf["roles"][a.base].items() if k in FIELDS}
+    path = target_file(a)
+    data = load(path)
+    if a.description:
+        base["description"] = a.description
+    data.setdefault("roles", {})[a.role] = base
+    save(path, data)
+    print(json.dumps({"ok": True, "file": path}))
+
+
+def cmd_rmrole(a):
+    if a.role == "pilot":
+        die("o piloto não pode ser removido")
+    path = target_file(a)
+    data = load(path)
+    roles = data.setdefault("roles", {})
+    in_global = a.role in (load(GLOBAL).get("roles") or {})
+    if a.scope == "global" or not in_global:
+        if a.role not in roles:
+            die(f"papel '{a.role}' não existe aqui")
+        roles.pop(a.role, None)   # papel próprio: apaga de vez
+    else:
+        roles[a.role] = None      # papel do global: esconde só neste Space (hh reset restaura)
+    save(path, data)
+    print(json.dumps({"ok": True, "file": path}))
+
+
+def archive_round(folder, content):
+    """Grava content em <folder>/rodadaN.md (N = maior existente + 1; O_EXCL: nunca sobrescreve).
+    Falhar aqui não derruba a entrega: devolve None e o runs/<nome>.md já está gravado."""
+    import re
+    try:
+        os.makedirs(folder, exist_ok=True)
+        nums = [int(m.group(1)) for f in os.listdir(folder)
+                if (m := re.fullmatch(r"rodada(\d+)\.md", f))]
+        n = max(nums, default=0) + 1
+        for _ in range(50):   # outro hh done na mesma pasta ao mesmo tempo: tenta o próximo
+            path = os.path.join(folder, f"rodada{n}.md")
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                n += 1
+                continue
+            with os.fdopen(fd, "w") as f:
+                f.write(content)
+            return path
+    except OSError as e:
+        print(f"aviso: rodada não arquivada ({e})", file=sys.stderr)
+    return None
+
+
+def cmd_shot(a):
+    """Captura só a janela do Herdr (herdr-app shot), recorta (--region) e reduz (--max) com sips."""
+    out = os.path.abspath(a.out)
+    if not out.lower().endswith(".png"):
+        die("a saída precisa terminar em .png")
+    if a.max < 1:
+        die("--max precisa ser ≥ 1")
+    if os.path.exists(out) and not a.force:
+        die(f"{out} já existe (use --force para sobrescrever)")
+    region = None
+    if a.region:
+        try:
+            region = [int(v) for v in a.region.split(",")]
+        except ValueError:
+            region = []
+        if len(region) != 4 or region[2] < 1 or region[3] < 1:
+            die("--region espera x,y,w,h em pixels da janela capturada (ex.: 0,0,800,600)")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = out[:-4] + f".tmp-{os.getpid()}.png"
+
+    def sips(*args):
+        r = subprocess.run(["sips", *args], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"sips falhou: {(r.stderr or r.stdout).strip()}")
+        return r.stdout
+
+    def size():
+        o = sips("-g", "pixelWidth", "-g", "pixelHeight", tmp)
+        v = {k.strip(): x.strip() for k, x in (l.split(":", 1) for l in o.splitlines()[1:] if ":" in l)}
+        return int(v["pixelWidth"]), int(v["pixelHeight"])
+
+    try:
+        r = subprocess.run(["herdr-app", "shot", tmp], capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            raise RuntimeError(f"herdr-app shot falhou: {(r.stderr or r.stdout).strip()}")
+        w, h = size()
+        if region:
+            x, y, rw, rh = region
+            if x < 0:   # a parte fora da janela é cortada, não deslocada
+                rw, x = rw + x, 0
+            if y < 0:
+                rh, y = rh + y, 0
+            if x >= w or y >= h or rw < 1 or rh < 1:
+                raise RuntimeError(f"--region {a.region} fica fora da janela ({w}x{h})")
+            rw, rh = min(rw, w - x), min(rh, h - y)
+            sips("--cropToHeightWidth", str(rh), str(rw), "--cropOffset", str(y), str(x), tmp)
+            w, h = size()
+        if max(w, h) > a.max:
+            sips("-Z", str(a.max), tmp)
+            w, h = size()
+        os.replace(tmp, out)
+    except (RuntimeError, OSError, KeyError, ValueError) as e:
+        die(str(e) or repr(e))
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    print(f"{out} {w}x{h} {os.path.getsize(out)} bytes")
+
+
+def cmd_done(a):
+    name = os.environ.get("HH_NAME") or os.environ.get("HC_TERMINAL_ID") or "worker"
+    root = os.environ.get("HH_ROOT") or space_root(None)
+    parent = os.environ.get("HH_PARENT")
+    body = "" if sys.stdin.isatty() else sys.stdin.read().strip()
+    summary = " ".join(a.summary).strip() or "(sem resumo)"
+    lid, lane = os.environ.get("HH_LANE"), None
+    if lid and LANE_RE.match(lid):
+        try:   # a entrega nunca se perde: qualquer problema com a esteira cai no caminho normal
+            lane = lane_ctx(lid, root, safe_cwd(), need=False)
+            if lane:
+                os.makedirs(os.path.join(lane[1], "runs"), exist_ok=True)
+        except (SystemExit, OSError, ValueError):
+            lane = None
+    if lane:   # entrega dentro da esteira: fica com ela (fora do worktree)
+        out = os.path.join(lane[1], "runs", name + ".md")
+    else:
+        try:
+            hroot = harness_root(root)
+        except (OSError, ValueError):
+            hroot = root
+        out = os.path.join(hroot, ".herdr", "runs", name + ".md")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    state = "BLOQUEADO" if a.blocked else "PRONTO"
+    content = f"# {name} — {state}\n\n{summary}\n\n{body}\n"
+    with open(out, "w") as f:
+        f.write(content)
+    rodada = archive_round(out[:-3], content)   # runs/<nome>/rodadaN.md, nunca sobrescreve
+    msg = f"[{state}] {name}: {summary} → {out}" + (f" (rodada: {rodada})" if rodada else "")
+    if parent:
+        r = subprocess.run(["hc", "send", parent, msg], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"aviso não entregue ({r.stderr.strip()}); resultado em {out}")
+            sys.exit(1)
+    print(msg)
+
+
+def skill_dirs(root):
+    return [("projeto", os.path.join(root, ".claude", "skills")),
+            ("usuário", os.path.join(HOME, ".claude", "skills"))]
+
+
+def read_skill(path):
+    name, desc = os.path.basename(os.path.dirname(path)), ""
+    try:
+        with open(path) as f:
+            head = f.read(4000)
+    except OSError:
+        return None
+    if head.startswith("---"):
+        lines = head.split("---", 2)[1].splitlines()
+        for i, line in enumerate(lines):
+            k, _, v = line.partition(":")
+            if line[:1] in (" ", "\t"):
+                continue
+            if k.strip() == "name" and v.strip():
+                name = v.strip().strip('"')
+            elif k.strip() == "description":
+                v = v.strip()
+                if v in (">", "|", ">-", "|-", ""):  # bloco YAML: junta as linhas indentadas
+                    more = []
+                    for nxt in lines[i + 1:]:
+                        if nxt[:1] not in (" ", "\t"):
+                            break
+                        more.append(nxt.strip())
+                    v = " ".join(more)
+                desc = v.strip('"').strip("'")
+    return {"name": name, "description": desc[:300]}
+
+
+def cmd_skills(a):
+    root = space_root(a.cwd)
+    seen, out = set(), []
+    for origin, d in skill_dirs(root):
+        if not os.path.isdir(d):
+            continue
+        for entry in sorted(os.listdir(d)):
+            f = os.path.join(d, entry, "SKILL.md")
+            sk = os.path.exists(f) and read_skill(f)
+            if sk and sk["name"] not in seen:
+                seen.add(sk["name"])
+                out.append(dict(sk, origin=origin))
+    print(json.dumps(out, ensure_ascii=False))
+
+
+FIELDS_U = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def transcripts(sid):
+    """Transcript da sessão + os dos subagentes (Task) dela."""
+    import glob
+    path = None
+    try:
+        with open(os.path.join(SESSIONS, "by-session", sid + ".json")) as f:
+            path = json.load(f).get("transcript_path")
+    except (OSError, json.JSONDecodeError):
+        pass
+    if not path or not os.path.exists(path):
+        found = glob.glob(os.path.join(HOME, ".claude/projects/*", sid + ".jsonl"))
+        path = found[0] if found else None
+    if not path:
+        return []
+    return [path] + glob.glob(os.path.join(path[:-6], "subagents", "*.jsonl"))
+
+
+def sum_file(path, cache):
+    """Soma o usage das mensagens do assistente, incremental (lê só o que cresceu)."""
+    st = os.stat(path)
+    c = cache.get(path)
+    if not c or st.st_size < c["offset"]:
+        c = {"offset": 0, "ids": [], "sum": dict.fromkeys(FIELDS_U, 0)}
+    if st.st_size > c["offset"]:
+        ids = set(c["ids"])
+        with open(path, "rb") as f:
+            f.seek(c["offset"])
+            data = f.read()
+        end = data.rfind(b"\n") + 1          # só linhas completas
+        for line in data[:end].splitlines():
+            try:
+                d = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if d.get("type") != "assistant":
+                continue
+            m = d.get("message") or {}
+            u = m.get("usage")
+            if not u:
+                continue
+            key = f"{m.get('id')}|{d.get('requestId')}"
+            if key in ids:
+                continue
+            ids.add(key)
+            for k in FIELDS_U:
+                c["sum"][k] += u.get(k) or 0
+        c["offset"] += end
+        c["ids"] = list(ids)[-5000:]
+    cache[path] = c
+    return c["sum"]
+
+
+def cost_of(sid):
+    try:
+        with open(os.path.join(SESSIONS, "by-session", sid + ".json")) as f:
+            return json.load(f).get("cost_usd") or 0.0
+    except (OSError, json.JSONDecodeError):
+        return 0.0
+
+
+def add_u(a, b):
+    return {k: a.get(k, 0) + b.get(k, 0) for k in set(a) | set(b)}
+
+
+def cmd_usage(a):
+    try:
+        with open(USAGE_CACHE) as f:
+            cache = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    led = ledger()
+    terms = (hc_json(["ls", "--json", "--all"]) or {}).get("terminals", [])
+    sess = {t["address"]: session_of(t["address"], led) for t in terms}
+    kids = {}  # sessão -> sessões filhas
+    for r in led:
+        if r.get("parent_session") and r.get("session"):
+            kids.setdefault(r["parent_session"], set()).add(r["session"])
+    for t in terms:
+        ps, cs = sess.get(t.get("parent") or ""), sess.get(t["address"])
+        if ps and cs:
+            kids.setdefault(ps, set()).add(cs)
+    own_memo = {}
+
+    def own(sid):
+        if sid not in own_memo:
+            u = dict.fromkeys(FIELDS_U, 0)
+            for p in transcripts(sid):
+                try:
+                    u = add_u(u, sum_file(p, cache))
+                except OSError:
+                    pass
+            u["cost_usd"] = cost_of(sid)
+            own_memo[sid] = u
+        return own_memo[sid]
+
+    def agg(sid, seen):
+        seen.add(sid)
+        tot, n = dict(own(sid)), 0
+        for k in kids.get(sid, ()):
+            if k not in seen:
+                sub, m = agg(k, seen)
+                tot, n = add_u(tot, sub), n + 1 + m
+        return tot, n
+
+    def fmt(u):
+        u = dict(u)
+        u["total"] = sum(u.get(k, 0) for k in FIELDS_U)
+        u["cost_usd"] = round(u.get("cost_usd", 0.0), 4)
+        return u
+
+    out = {}
+    for t in terms:
+        sid = sess.get(t["address"])
+        if not sid:
+            continue
+        total, n = agg(sid, set())
+        out[t["address"]] = {"session": sid, "own": fmt(own(sid)), "agg": fmt(total), "children": n}
+    os.makedirs(STATE, exist_ok=True)
+    with open(USAGE_CACHE + ".tmp", "w") as f:
+        json.dump(cache, f)
+    os.replace(USAGE_CACHE + ".tmp", USAGE_CACHE)
+    print(json.dumps({"updated": int(__import__("time").time()), "terminals": out}))
+
+
+def cmd_templates(a):
+    conf = resolve(HOME)
+    os.makedirs(TEMPLATES, exist_ok=True)
+    written = []
+    for role, cfg in conf["roles"].items():
+        if role == "pilot":
+            continue
+        cmd = f"claude --model {cfg.get('model')} --effort {cfg.get('effort', 'medium')}"
+        cmd += f" --permission-mode {cfg.get('permission', 'auto')}"
+        if cfg.get("readonly"):
+            cmd += " --disallowedTools Edit,Write,NotebookEdit"
+        body = instructions(HOME, role)
+        if cfg.get("skills"):
+            body += "\n\nSkills: " + ", ".join(cfg["skills"]) + "."
+        body += ("\n\nNão abra outros agentes. Ao terminar ou travar, avise quem te "
+                 "chamou com `hc send` (resultado longo: grave em arquivo e mande o caminho).")
+        p = os.path.join(TEMPLATES, role + ".md")
+        with open(p, "w") as f:
+            f.write(f"---\nname: {role}\ndescription: {cfg.get('description', '')}\n"
+                    f"command: {cmd}\n---\n\n{body}\n")
+        written.append(p)
+    print(json.dumps({"ok": True, "templates": written}))
+
+
+# ---------- renovar piloto ----------
+# Piloto com contexto grande: ele escreve a parte dele do handoff, o hh junta a parte mecânica e abre um
+# piloto novo (mesmo modelo/effort/labels/esteira, aba ao lado) que lê o handoff e fecha o antigo com
+# `hh pilot --ack`. A sessão antiga continua recuperável com `claude --resume <sessão>`.
+# Estado em <.herdr>/renew.json (ou lanes/<id>/renew.json): {pilot, session, asked_at, go_at, new, mode}.
+HANDOFF_MAX = 4000
+PILOT_PART_MAX = 2000
+PILOT_HEAD = "## Do piloto"
+MECH_HEAD = "## Mecânico"
+_re = __import__("re")
+SECRET_RES = [
+    (_re.compile(r"(?i)\b(password|passwd|senha|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*)"
+                 r"(?:(?:Bearer|Basic|Token)\s+)?\S+"), r"\1\2<omitido>"),
+    (_re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 <omitido>"),
+    (_re.compile(r"(://)[^:/\s@]*:[^@\s]+@"), r"\1<omitido>@"),                   # DSN com senha
+    # "a senha do banco é hunter2", "the password is X"
+    (_re.compile(r"(?i)\b(senha|password|passwd|segredo|secret|token|api[ _-]?key)\b([^\n.:=]{0,40}?\s(?:é|era|fica|is|was)\s+)"
+                 r"\S+"), r"\1\2<omitido>"),
+    (_re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|"
+                 r"AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})"), "<omitido>"),
+    # string longa com maiúscula, minúscula e dígito (chave/tokens); uuid e slugs não casam
+    (_re.compile(r"(?<![\w/.-])(?=[A-Za-z0-9+_=-]*[A-Z])(?=[A-Za-z0-9+_=-]*[a-z])(?=[A-Za-z0-9+_=-]*\d)"
+                 r"[A-Za-z0-9+_=-]{32,}"), "<omitido>"),
+]
+
+
+def scrub(text):
+    for rx, rep in SECRET_RES:
+        text = rx.sub(rep, text)
+    return text
+
+
+def renew_target(a):
+    """(raiz, esteira ou None, pasta do estado/handoff, endereço do piloto, registro). Durante a troca (antigo e
+    novo vivos), vale o antigo — o novo, para --ctx — segundo o renew.json."""
+    lid = a.lane or os.environ.get("HH_LANE")
+    if lid:
+        lane = lane_arg(a)
+        root, hdir = lane[2].get("worktree"), lane[1]
+        if not root:
+            die(f"a esteira {lane[0]} não tem worktree")
+    else:
+        lane = None
+        root = space_root(a.cwd or os.environ.get("HH_ROOT") or safe_cwd())
+        hdir = os.path.join(harness_root(root), ".herdr")
+    ps = pilots_of(root, lane[0] if lane else None)
+    me = os.environ.get("HC_TERMINAL_ID")
+    where = f"da esteira {lane[0]}" if lane else f"de {root}"
+    if me in ps:
+        addr = me
+    elif len(ps) == 1:
+        addr = next(iter(ps))
+    elif not ps:
+        die(f"nenhum piloto vivo {where}")
+    else:
+        rs = load(os.path.join(hdir, "renew.json"))
+        if rs.get("pilot") not in ps or rs.get("new") not in ps:
+            die(f"mais de um piloto vivo {where}: {', '.join(sorted(ps))}")
+        addr = rs["new"] if a.ctx else rs["pilot"]
+    os.makedirs(hdir, exist_ok=True)
+    return root, lane, hdir, addr, ps[addr]
+
+
+def live_children(addr):
+    """Nomes dos terminais vivos cujo pai é `addr` (os workers dele)."""
+    return [f"{t.get('name') or t['address']} ({t['address']})"
+            for t in (hc_json(["ls", "--json"]) or {}).get("terminals", [])
+            if t.get("parent") == addr and t.get("state") == "live"]
+
+
+def refuse_if_children(addr):
+    kids = live_children(addr)
+    if kids:
+        die(f"o piloto {addr} tem workers vivos: {', '.join(kids)}. Espere terminarem (ou feche-os) e renove depois")
+
+
+def cut(text, n, note):
+    """Corta em até n caracteres (na última quebra de linha, se ela não estiver no começo) + nota."""
+    if len(text) <= n:
+        return text
+    n = max(0, n - len(note) - 1)
+    k = text.rfind("\n", 0, n)
+    return (text[:k] if k > n // 2 else text[:n]).rstrip() + "\n" + note
+
+
+def write_atomic(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def renew_flag(lane):
+    return f" --lane {lane[0]}" if lane else ""
+
+
+def already_renewed(hdir, addr):
+    rs = load(os.path.join(hdir, "renew.json"))
+    if rs.get("pilot") == addr and rs.get("new") and rs["new"] in live_terminals():
+        die(f"já renovado: o piloto novo é {rs['new']}; nele, rode hh pilot --ack")
+    return rs
+
+
+def cmd_renew_ask(a):
+    root, lane, hdir, addr, _ = renew_target(a)
+    already_renewed(hdir, addr)
+    refuse_if_children(addr)
+    import time
+    path = os.path.join(hdir, "handoff.md")
+    with lane_lock(hdir):
+        if os.path.exists(path):   # o anterior sai do caminho (handoff.prev.md): o piloto escreve num arquivo novo
+            os.replace(path, os.path.join(hdir, "handoff.prev.md"))
+        save(os.path.join(hdir, "renew.json"),
+             {"pilot": addr, "session": session_of(addr), "asked_at": time.time(), "handoff": path})
+    msg = (f"[RENOVAR] Vou trocar você por um piloto novo (contexto grande). Escreva agora a SUA parte do handoff "
+           f"em {path} (sobrescreva o arquivo; comece com a linha '{PILOT_HEAD}'; até ~1500 caracteres): decisões "
+           "tomadas, pendências e próximos passos, combinados com o usuário. Nada de aprovação sensível (o piloto "
+           "novo pergunta de novo) nem segredos. A parte mecânica (missão, entregas, workers, esteiras) o hh gera. "
+           f"Depois rode `hh pilot --renew --go{renew_flag(lane)}` e pare: o piloto novo fecha esta sessão.")
+    r = subprocess.run(["hc", "send", addr, msg], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"não consegui avisar o piloto {addr}: {r.stderr.strip() or r.stdout.strip()}")
+    print(json.dumps({"state": "asked", "pilot": addr, "handoff": path}, ensure_ascii=False))
+
+
+def mission_parts(path):
+    """(H1, itens abertos): itens numerados/listas e '## Item' sem ✅."""
+    text = read_text(path) or ""
+    h1 = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), "")
+    items = []
+    for l in text.splitlines():
+        s = l.strip()
+        if _re.match(r"^(\d+[.)]|[-*]|##+\s+Item\b)\s*", s) and "✅" not in s and "[x]" not in s.lower():
+            items.append(one_line(_re.sub(r"^(#+|[-*])\s*", "", s), 150))
+    return h1, items
+
+
+def run_summaries(runs, n=8):
+    """1ª linha de resumo das últimas `n` entregas (runs/<nome>.md, mais novas antes)."""
+    from datetime import datetime
+    try:
+        files = [os.path.join(runs, f) for f in os.listdir(runs) if f.endswith(".md")]
+    except OSError:
+        return []
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    out = []
+    for p in files[:n]:
+        lines = [l.strip() for l in (read_text(p, 2000) or "").splitlines() if l.strip()]
+        head = lines[0].lstrip("# ") if lines else os.path.basename(p)[:-3]
+        summ = next((l for l in lines[1:] if not l.startswith("#")), "")
+        day = datetime.fromtimestamp(os.path.getmtime(p)).strftime("%m-%d %H:%M")
+        out.append(f"- {one_line(head, 70)} ({day}): {one_line(summ, 150)}")
+    return out
+
+
+def live_workers(root, skip):
+    """Agentes vivos (não pilotos) desta raiz, pelo ledger."""
+    rp = os.path.realpath(root)
+    last = {r["address"]: r for r in ledger() if r.get("address")}
+    out = []
+    for t in (hc_json(["ls", "--json"]) or {}).get("terminals", []):
+        r = last.get(t["address"])
+        if (t.get("state") != "live" or t["address"] == skip or not r or r.get("role") == "pilot"
+                or os.path.realpath(r.get("root") or "") != rp):
+            continue
+        out.append(f"- {r.get('name')} ({t['address']}, {r.get('role')}, pai {t.get('parent') or '-'}, "
+                   f"{t.get('status') or '?'})")
+    return out
+
+
+def handoff_mech(root, lane, hdir, old):
+    from datetime import datetime
+    mdir = lane[1] if lane else hdir
+    h1, items = mission_parts(os.path.join(mdir, "mission.md"))
+    out = [f"{MECH_HEAD} (gerado por hh pilot --renew --go em {datetime.now().strftime('%Y-%m-%d %H:%M')})",
+           f"### Missão{f' da esteira {lane[0]}' if lane else ''}: {h1 or '(sem H1)'}",
+           f"Fonte: {os.path.join(mdir, 'mission.md')}"]
+    if lane:
+        st = lane[2]
+        out.append(f"Esteira: etapa {st.get('stage')} · branch {st.get('branch')} (base {st.get('base')}) · "
+                   f"worktree {st.get('worktree')}")
+        out.append(f"Plano: {plan_status(lane[1], st)}")
+    out += ["Itens abertos:"] + ([f"- {i}" for i in items[:12]] or ["- (nenhum sem ✅)"])
+    out += ["### Workers vivos"] + (live_workers(root, old) or ["- (nenhum)"])
+    m = main_repo(root)
+    lanes = [s for s in (lanes_of(m[0]) if m else []) if not s.get("closed_at")]
+    out += ["### Esteiras abertas (hh lanes)"] + (
+        [f"- {s.get('id')} · {s.get('stage') or '?'} · {s.get('branch') or ''} · {one_line(s.get('title') or '', 60)}"
+         for s in lanes[:10]] + ([f"- (+{len(lanes) - 10})"] if len(lanes) > 10 else []) or ["- (nenhuma)"])
+    # por último: é o que o corte de 4k sacrifica (as entregas inteiras ficam em runs/)
+    out += ["### Últimas entregas (runs/)"] + (run_summaries(os.path.join(mdir, "runs")) or ["- (nenhuma)"])
+    return "\n".join(out), h1
+
+
+def pilot_part(path, rs, addr):
+    """Seção escrita pelo piloto depois do [RENOVAR] (None se não escreveu)."""
+    try:
+        fresh = rs.get("pilot") == addr and rs.get("asked_at") and os.path.getmtime(path) > rs["asked_at"]
+    except OSError:
+        fresh = False
+    if not fresh:
+        return None
+    text = read_text(path) or ""
+    # a ÚLTIMA seção escrita (se ele anexou em vez de sobrescrever); só o cabeçalho numa linha própria,
+    # nunca "## Do piloto" citado no meio do texto
+    heads = list(_re.finditer(r"(?m)^" + _re.escape(PILOT_HEAD) + r"[ \t]*$", text))
+    text = text[heads[-1].start():] if heads else text
+    j = text.find("\n" + MECH_HEAD)
+    text = (text[:j] if j >= 0 else text).strip()
+    if not text or text == PILOT_HEAD:
+        return None
+    if not text.startswith(PILOT_HEAD):
+        text = PILOT_HEAD + "\n" + text
+    return text
+
+
+def cmd_renew_go(a):
+    import time
+    root, lane, hdir, addr, rec = renew_target(a)
+    path = os.path.join(hdir, "handoff.md")
+    with lane_lock(hdir):
+        rs = already_renewed(hdir, addr)
+        refuse_if_children(addr)
+        info = hc_json(["get", addr, "--json"]) or {}
+        old_labels = info.get("labels") or {}
+        old_name = rec.get("name") or old_labels.get("harness.name") or ("piloto-" + lane[0] if lane else "piloto")
+        sid = statusline_sid(addr) or old_labels.get("harness.session") or session_of(addr)   # a ATUAL (/clear)
+        mine = pilot_part(path, rs, addr)
+        mode = "piloto+mecânico" if mine else "só mecânico"
+        if mine and len(mine) > PILOT_PART_MAX:
+            write_atomic(os.path.join(hdir, "handoff.piloto.md"), scrub(mine) + "\n")
+            mine = cut(mine, PILOT_PART_MAX, "…(cortado; íntegra em handoff.piloto.md)")
+        if not mine:
+            mine = (PILOT_HEAD + "\n(ausente: renovação SÓ MECÂNICA — o piloto antigo não escreveu a parte dele. "
+                    "Decisões e combinados com o usuário: pergunte a ele; aprovações sensíveis, de novo.)")
+        mech, h1 = handoff_mech(root, lane, hdir, addr)
+        head = (f"missão: {h1 or '(sem H1)'} · data: {time.strftime('%Y-%m-%d')} · de: {old_name}\n"
+                f"> renovação {mode} · terminal antigo {addr} · sessão {sid or '?'} (claude --resume)\n"
+                + (f"> esteira {lane[0]}\n" if lane else ""))
+        text = scrub(head + "\n" + mine + "\n\n")
+        mech = scrub(mech)
+        text += cut(mech, HANDOFF_MAX - len(text) - 1, "…(cortado em 4k)") + "\n"
+        write_atomic(path, text)
+        # piloto novo: mesmo modelo/effort/labels/esteira do antigo
+        conf = resolve(root)
+        pc = conf["roles"]["pilot"] = dict(conf["roles"]["pilot"])
+        for k in ("model", "effort"):
+            if old_labels.get(f"harness.{k}"):
+                pc[k] = old_labels[f"harness.{k}"]
+        own = {"role", "root", "model", "effort", "session", "account", "account_reason", "lane", "stage",
+               "branch", "mission", "renew_from", "renew_session"}
+        extra = [f"{k}={v}" for k, v in old_labels.items()
+                 if k.startswith("harness.") and k[8:] not in own]
+        extra += [f"harness.renew_from={addr}", f"harness.renew_session={sid or ''}"]
+        task = (f"renovação do piloto {old_name} ({addr}). Antes de tudo leia {path} (handoff) e rode "
+                "`hh pilot --ack` (fecha o piloto antigo); depois siga a missão a partir do handoff.")
+        space = old_labels.get("herdr.space")
+        r, new = open_pilot(conf, old_name, task, space, lane, focus=not a.no_focus, extra_labels=extra)
+        if r.returncode != 0 or not new:
+            die(f"handoff gravado em {path}, mas o piloto novo não abriu: {(r.stderr or r.stdout).strip()}")
+        moved = move_tab_beside(new, addr)
+        rs.update({"pilot": addr, "session": sid, "go_at": time.time(), "new": new, "mode": mode})
+        save(os.path.join(hdir, "renew.json"), rs)
+    print(json.dumps({"state": "opened", "pilot": addr, "new": new, "mode": mode, "handoff": path,
+                      "chars": len(text), "beside": moved}, ensure_ascii=False))
+
+
+def term_place(addr, spaces=None):
+    """(space, índice da aba, aba, pane) do terminal no app; None se não está em nenhuma aba."""
+    for sp in spaces if spaces is not None else app_spaces():
+        for i, tb in enumerate(sp.get("tabs") or []):
+            for t in tb.get("terminals") or []:
+                if t.get("terminal") == addr:
+                    return sp, i, tb, t.get("pane")
+    return None
+
+
+def move_tab_beside(new, old):
+    """Põe a aba do piloto novo logo à direita da do antigo (mesmo Space)."""
+    spaces = app_spaces()
+    po, pn = term_place(old, spaces), term_place(new, spaces)
+    if not po or not pn or po[0]["id"] != pn[0]["id"] or po[2]["id"] == pn[2]["id"]:
+        return False
+    want = po[1] + 1 if pn[1] > po[1] else po[1]   # 0-based, depois de tirar a aba nova do lugar
+    if want == pn[1]:
+        return True
+    r = app_do("tab.move", {"id": pn[2]["id"], "index": want + 1})   # tab.move conta a partir de 1
+    after = term_place(new)
+    return r.returncode == 0 and bool(after) and after[1] == term_place(old)[1] + 1
+
+
+def term_info(addr):
+    """`hc get` do terminal: dict; None se ele não existe mais (rc 3). Outro erro do hc: aborta."""
+    r = subprocess.run(["hc", "get", addr, "--json"], capture_output=True, text=True)
+    if r.returncode == 3:
+        return None
+    try:
+        if r.returncode == 0:
+            return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        pass
+    die(f"hc get {addr} falhou (rc {r.returncode}): {(r.stderr or r.stdout).strip()[:200]}; tente de novo")
+
+
+def cmd_pilot_ack(a):
+    me = os.environ.get("HC_TERMINAL_ID") or die("rode no terminal do piloto novo (HC_TERMINAL_ID)")
+    labels = (term_info(me) or {}).get("labels") or {}
+    old = labels.get("harness.renew_from") or die("este terminal não veio de uma renovação (sem harness.renew_from)")
+    sid = labels.get("harness.renew_session") or die(
+        f"sem harness.renew_session: não sei qual sessão roda em {old}; feche-o à mão se for o piloto antigo")
+    info = term_info(old)
+    ol = (info or {}).get("labels") or {}
+    cfg_dir = next((x.split("=", 1)[1] for x in (info or {}).get("argv") or [] if x.startswith("CLAUDE_CONFIG_DIR=")),
+                   None)
+    out = {"from": old, "session": sid, "cwd": (info or {}).get("cwd") or ol.get("harness.root")}
+    if info and info.get("state") == "live":
+        if sid not in (ol.get("harness.session"), statusline_sid(old)):   # label = como abriu; status line = após /clear
+            die(f"o terminal {old} hoje roda outra sessão ({statusline_sid(old) or ol.get('harness.session')}); não fecho")
+        refuse_if_children(old)
+        place = term_place(old)
+        if place and place[3]:
+            app_do("pane.close", {"pane": place[3]})
+        if (term_info(old) or {}).get("state") == "live":
+            subprocess.run(["hc", "kill", old], capture_output=True)
+        if (term_info(old) or {}).get("state") == "live":
+            die(f"não consegui fechar o piloto antigo {old}")
+        out["state"] = "closed"
+    else:   # não existe mais (rc 3) ou já terminou
+        out["state"] = "already_closed"
+    out["resume"] = (f"cd {json.dumps(out['cwd'])} && " if out["cwd"] else "") \
+        + (f"CLAUDE_CONFIG_DIR={json.dumps(cfg_dir)} " if cfg_dir else "") + f"claude --resume {sid}"
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def last_context(path):
+    """(tokens, modelo) da última mensagem do assistente no jsonl, lendo só o fim do arquivo."""
+    size = os.path.getsize(path)
+    chunk = 256 * 1024
+    with open(path, "rb") as f:
+        while True:
+            start = max(0, size - chunk)
+            f.seek(start)
+            data = f.read(size - start)
+            lines = data.split(b"\n")
+            if start > 0:
+                lines = lines[1:]   # 1ª linha pode estar cortada
+            for line in reversed(lines):
+                if b'"assistant"' not in line or b'"usage"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                m = d.get("message") or {}
+                u = m.get("usage")
+                if (d.get("type") != "assistant" or d.get("isSidechain") or not u
+                        or d.get("isApiErrorMessage") or m.get("model") == "<synthetic>"):
+                    continue   # erro de API/mensagem sintética: usage zerada, não é o contexto
+                n = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens",
+                                                "cache_creation_input_tokens"))
+                if n:
+                    return n, m.get("model")
+            if start == 0 or chunk >= 8 * 1024 * 1024:
+                return None, None
+            chunk *= 4
+
+
+def cmd_pilot_ctx(a):
+    root, lane, hdir, addr, rec = renew_target(a)
+    try:
+        with open(os.path.join(SESSIONS, addr + ".json")) as f:
+            sid = json.load(f).get("session_id")
+    except (OSError, json.JSONDecodeError, AttributeError):
+        sid = None
+    sid = sid or rec.get("session") or session_of(addr)
+    paths = transcripts(sid) if sid else []
+    if not paths:
+        die(f"sem transcript da sessão do piloto {addr} ({sid})")
+    tokens, model = last_context(paths[0])
+    if tokens is None:
+        die(f"nenhuma chamada do assistente ainda em {paths[0]}")
+    window = 1_000_000 if "1m" in (model or "").lower() or tokens > 200_000 else 200_000
+    print(json.dumps({"tokens": tokens, "pct": round(100 * tokens / window, 1), "model": model,
+                      "window": window, "pilot": addr, "session": sid}, ensure_ascii=False))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="hh", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def scoped(sp):
+        sp.add_argument("--scope", choices=["space", "global"], default="space")
+        sp.add_argument("--cwd")
+
+    s = sub.add_parser("config"); scoped(s)   # --scope global: só o global, sem o Space
+    s.set_defaults(fn=lambda a: print(json.dumps(
+        global_view(a.cwd) if a.scope == "global" else resolve(a.cwd), ensure_ascii=False, indent=1)))
+    s = sub.add_parser("spawn"); s.add_argument("role"); s.add_argument("task", nargs="*")
+    s.add_argument("--name"); s.add_argument("--cwd")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--show", dest="show", action="store_true", default=None)
+    g.add_argument("--hidden", dest="show", action="store_false")
+    s.set_defaults(fn=cmd_spawn)
+    s = sub.add_parser("argv"); s.add_argument("role"); s.add_argument("task", nargs="*")
+    s.add_argument("--name"); s.add_argument("--cwd"); s.set_defaults(fn=cmd_argv)
+    s = sub.add_parser("pilot"); s.add_argument("task", nargs="*"); s.add_argument("--cwd")
+    s.add_argument("--space"); s.add_argument("--name"); s.add_argument("--lane")
+    s.add_argument("--no-focus", action="store_true", help="abre a aba sem mostrá-la")
+    s.add_argument("--renew", action="store_true", help="pede ao piloto a parte dele do handoff")
+    s.add_argument("--go", action="store_true", help="com --renew: gera o handoff e abre o piloto novo")
+    s.add_argument("--ack", action="store_true", help="(piloto novo) fecha o antigo e mostra a sessão dele")
+    s.add_argument("--ctx", action="store_true", help="tokens do contexto da última chamada do piloto")
+    s.set_defaults(fn=cmd_pilot)
+    s = sub.add_parser("lane"); ls = s.add_subparsers(dest="op", required=True)
+    x = ls.add_parser("new"); x.add_argument("--id"); x.add_argument("--title"); x.add_argument("--branch")
+    x.add_argument("--base"); x.add_argument("--no-pilot", action="store_true")
+    x.add_argument("--no-focus", action="store_true"); x.add_argument("--cwd"); x.set_defaults(fn=cmd_lane_new)
+    x = ls.add_parser("close"); x.add_argument("id"); x.add_argument("--discard", action="store_true")
+    x.add_argument("--purge", action="store_true", help="(usuário, nunca agente) exclui a esteira e tudo dela")
+    x.add_argument("--force-unpushed", action="store_true", help="com --purge: aceita perder commits não enviados")
+    x.add_argument("--dry-run", action="store_true", help="com --purge: só mostra o JSON do que sairia (exit 0)")
+    x.add_argument("--cwd"); x.set_defaults(fn=cmd_lane_close)
+    x = ls.add_parser("preview"); x.add_argument("id"); x.add_argument("--discard", action="store_true")
+    x.add_argument("--force-unpushed", action="store_true"); x.add_argument("--cwd")
+    x.set_defaults(fn=cmd_lane_preview)
+    x = ls.add_parser("set"); x.add_argument("--title"); x.add_argument("--url"); x.add_argument("--source")
+    x.add_argument("--lane"); x.add_argument("--cwd"); x.set_defaults(fn=cmd_lane_set)
+    x = ls.add_parser("approve"); x.add_argument("lane", nargs="?"); x.add_argument("--note")
+    x.add_argument("--sha", help="sha256 do plano que você leu (o botão passa); recusa se o arquivo for outro")
+    x.add_argument("--cwd"); x.set_defaults(fn=cmd_lane_approve)
+    s = sub.add_parser("lanes"); s.add_argument("--json", action="store_true"); s.add_argument("--cwd")
+    s.set_defaults(fn=cmd_lanes)
+    s = sub.add_parser("stage"); s.add_argument("stage"); s.add_argument("--note"); s.add_argument("--lane")
+    s.add_argument("--cwd"); s.set_defaults(fn=cmd_stage)
+    s = sub.add_parser("set"); s.add_argument("role"); s.add_argument("field")
+    s.add_argument("value"); scoped(s); s.set_defaults(fn=cmd_set)
+    s = sub.add_parser("reset"); s.add_argument("role"); s.add_argument("field", nargs="?")
+    s.add_argument("--cwd"); s.set_defaults(fn=cmd_reset)
+    s = sub.add_parser("visible"); s.add_argument("value"); scoped(s); s.set_defaults(fn=cmd_visible)
+    s = sub.add_parser("add"); s.add_argument("role"); s.add_argument("--from", dest="base", required=True)
+    s.add_argument("--description")
+    scoped(s); s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("rm-role"); s.add_argument("role"); scoped(s); s.set_defaults(fn=cmd_rmrole)
+    s = sub.add_parser("templates"); s.set_defaults(fn=cmd_templates)
+    s = sub.add_parser("skills"); s.add_argument("--cwd"); s.set_defaults(fn=cmd_skills)
+    s = sub.add_parser("usage"); s.set_defaults(fn=cmd_usage)
+    s = sub.add_parser("accounts"); s.add_argument("--refresh", action="store_true"); s.add_argument("--cwd")
+    s.set_defaults(fn=cmd_accounts)
+    s = sub.add_parser("account")
+    s.add_argument("op", choices=["add", "login", "principal", "up", "down", "label", "rm", "switch-at", "reset"])
+    s.add_argument("id", nargs="?", default=""); s.add_argument("value", nargs="?")
+    s.add_argument("--scope", choices=["space", "global"], default="global"); s.add_argument("--cwd")
+    s.add_argument("--label"); s.add_argument("--dir"); s.add_argument("--login", action="store_true")
+    s.set_defaults(fn=cmd_account)
+    s = sub.add_parser("done"); s.add_argument("summary", nargs="*")
+    s.add_argument("--blocked", action="store_true"); s.set_defaults(fn=cmd_done)
+    s = sub.add_parser("shot"); s.add_argument("out")
+    s.add_argument("--region", help="x,y,w,h em pixels da janela capturada")
+    s.add_argument("--max", type=int, default=1200, help="lado maior em px (padrão 1200)")
+    s.add_argument("--force", action="store_true", help="sobrescreve a saída se já existir")
+    s.set_defaults(fn=cmd_shot)
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
